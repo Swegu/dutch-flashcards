@@ -1,4 +1,4 @@
-const CACHE = 'woordjes-shell-v6';
+const CACHE = 'woordjes-shell-v7';
 const ASSETS = ['/', '/index.html', '/style.css', '/app.js', '/icon.svg', '/manifest.json'];
 
 self.addEventListener('install', e => {
@@ -25,7 +25,7 @@ self.addEventListener('fetch', e => {
         }
         return res;
       })
-      .catch(() => caches.match(e.request))
+      .catch(() => caches.match(e.request).then(r => r || new Response('Offline', { status: 503 })))
   );
 });
 

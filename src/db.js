@@ -12,7 +12,7 @@ db.pragma('foreign_keys = ON');
 
 const CEFR_LEVELS = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
 const LEVELS_VERSION = '1';
-const THEMAS_VERSION = '2';
+const THEMAS_VERSION = '3';
 
 function computeWordLevel({ rank, word, topics, exampleNl, rawTopics }) {
   if (rawTopics) {
@@ -145,6 +145,13 @@ CREATE TABLE IF NOT EXISTS user_skips(
   word_id INTEGER NOT NULL REFERENCES words(id) ON DELETE CASCADE,
   PRIMARY KEY(user_id, word_id)
 );
+
+CREATE TABLE IF NOT EXISTS undo_tokens(
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  token TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
 `);
 
 // Schema migrations for existing databases
@@ -193,15 +200,18 @@ ensureColumns('progress', [
   ['last_rating', 'INTEGER'],
 ]);
 db.exec('CREATE INDEX IF NOT EXISTS progress_priority ON progress(user_id, priority DESC, due ASC)');
-db.exec(`
-  UPDATE progress
-  SET priority = CASE
-    WHEN wrong > correct OR box = 0 THEN 2
-    WHEN box >= 3 THEN 0
-    ELSE 1
-  END
-  WHERE last_rating IS NULL
-`);
+if (db.prepare("SELECT value FROM meta WHERE key='progress_priority_migrated'").get()?.value !== '1') {
+  db.exec(`
+    UPDATE progress
+    SET priority = CASE
+      WHEN wrong > correct OR box = 0 THEN 2
+      WHEN box >= 3 THEN 0
+      ELSE 1
+    END
+    WHERE last_rating IS NULL
+  `);
+  db.prepare("INSERT INTO meta VALUES('progress_priority_migrated', '1') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+}
 
 // Allow NULL rank on older schemas where rank had NOT NULL constraint
 const rankInfo = db.prepare("SELECT \"notnull\" FROM pragma_table_info('words') WHERE name='rank'").get();
@@ -259,6 +269,8 @@ if (curThemasVer !== THEMAS_VERSION) {
 }
 
 db.CEFR_LEVELS = CEFR_LEVELS;
+db.LEVELS_VERSION = LEVELS_VERSION;
+db.THEMAS_VERSION = THEMAS_VERSION;
 db.THEMA_LIST = THEMA_LIST;
 db.seedThemaWords = seedThemaWords;
 db.computeWordLevel = computeWordLevel;

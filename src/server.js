@@ -63,7 +63,8 @@ app.post('/api/login', (req, res) => {
 });
 
 app.post('/api/logout', (req, res) => {
-  db.prepare('DELETE FROM sessions WHERE token=?').run(sidOf(req));
+  const sid = sidOf(req);
+  if (sid) db.prepare('DELETE FROM sessions WHERE token=?').run(sid);
   res.clearCookie('sid').json({});
 });
 
@@ -71,7 +72,10 @@ app.get('/api/me', auth, (req, res) => res.json({ username: req.user.username })
 
 // ---------- import status ----------
 app.get('/api/status', (req, res) => res.json(importStatus()));
-app.post('/api/import/retry', (req, res) => { startImport(); res.json({}); });
+app.post('/api/import/retry', (req, res, next) => {
+  if (importStatus().ready) return auth(req, res, next);
+  next();
+}, (req, res) => { startImport(); res.json({}); });
 
 // ---------- helpers ----------
 const todayIso = () => new Date().toISOString().slice(0, 10);
@@ -266,6 +270,7 @@ app.get('/api/cards', auth, (req, res) => {
 
   let batchLimit = limit;
   let maxNewInBatch = limit;
+  let maxConsolidateInBatch = limit;
 
   if (mode === 'daily' && !extra) {
     const todayRow = db.prepare('SELECT reviews, correct, new_words, goal_met FROM daily WHERE user_id=? AND day=?').get(uid, day)
@@ -284,9 +289,11 @@ app.get('/api/cards', auth, (req, res) => {
     if (totalNeededToday <= 0) return res.json([]);
     batchLimit = Math.min(limit, totalNeededToday);
     maxNewInBatch = Math.min(remNew, batchLimit);
+    maxConsolidateInBatch = Math.min(remReviews, batchLimit);
   } else {
     // In free practice or extra mode, still interleave due cards with new words nicely
     maxNewInBatch = batchLimit;
+    maxConsolidateInBatch = batchLimit;
   }
 
   // Step 1: Fetch due cards (strictly ordered High -> Normal -> Low priority)
@@ -377,8 +384,8 @@ app.get('/api/cards', auth, (req, res) => {
   // Step 3: Consolidation stage — if daily review quota still needs cards (or free mode has no unseen words left),
   // reinforce recently learned / low-box words
   let pickedConsolidate = [];
-  if (pickedDue.length + pickedFresh.length < batchLimit) {
-    const neededConsolidate = batchLimit - (pickedDue.length + pickedFresh.length);
+  const neededConsolidate = Math.min(maxConsolidateInBatch, batchLimit - (pickedDue.length + pickedFresh.length));
+  if (neededConsolidate > 0) {
     const allUsedIds = [...exclude, ...pickedDue.map(c => c.id), ...pickedFresh.map(c => c.id)];
     const usedClause = allUsedIds.length ? `AND w.id NOT IN (${allUsedIds.map(() => '?').join()})` : '';
     const consPoolLimit = order === 'random' ? Math.max(neededConsolidate * 3, 25) : neededConsolidate;
@@ -446,7 +453,7 @@ app.get('/api/search', auth, (req, res) => {
   const uid = req.user.id;
   const like = `%${q}%`;
   const rows = db.prepare(`
-    SELECT w.*, COALESCE(p.box, 0) AS box, (p.word_id IS NULL) AS isNew
+    SELECT w.*, COALESCE(p.box, 0) AS box, COALESCE(p.priority, 1) AS priority, p.last_rating, (p.word_id IS NULL) AS isNew
     FROM words w
     LEFT JOIN progress p ON p.word_id = w.id AND p.user_id = ?
     WHERE w.globally_skipped = 0
@@ -633,7 +640,7 @@ app.get('/api/daily-words', auth, (req, res) => {
   const rawDay = String(req.query.day || '').trim();
   const day = /^\d{4}-\d{2}-\d{2}$/.test(rawDay) ? rawDay : todayIso();
   const rows = db.prepare(`
-    SELECT w.*, COALESCE(p.box, 0) AS box, 0 AS isNew,
+    SELECT w.*, COALESCE(p.box, 0) AS box, COALESCE(p.priority, 1) AS priority, 0 AS isNew,
            dw.is_new AS learnedToday, dw.last_rating AS lastRating,
            dw.reviews AS todayReviews, dw.updated_at AS reviewedAt
     FROM daily_words dw
@@ -747,21 +754,41 @@ app.post('/api/review', auth, (req, res) => {
         reviews = reviews + 1,
         updated_at = excluded.updated_at
     `).run(uid, day, wordId, isFirstReview ? 1 : 0, rating, now);
+
+    const undoId = crypto.randomBytes(16).toString('hex');
+    const undoPayload = JSON.stringify({ wordId, day, ok, isFirstReview, prevProgress, prevDaily, prevDailyWord, prevUser });
+    db.prepare(`
+      INSERT INTO undo_tokens(user_id, token, payload, created_at)
+      VALUES(?, ?, ?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET token=excluded.token, payload=excluded.payload, created_at=excluded.created_at
+    `).run(uid, undoId, undoPayload, now);
+    res.locals.undoId = undoId;
   })();
 
   res.json({
     gained,
     dailyGoalJustMet,
-    undoToken: { wordId, day, ok, isFirstReview, prevProgress, prevDaily, prevDailyWord, prevUser },
+    undoToken: { id: res.locals.undoId },
     stats: getStats(uid),
   });
 });
 
 app.post('/api/review/undo', auth, (req, res) => {
-  const { wordId, day, ok, isFirstReview, prevProgress, prevDaily, prevDailyWord, prevUser } = req.body || {};
-  if (!Number.isInteger(wordId) || !prevUser) return res.status(400).json({ error: 'Invalid undo payload' });
+  const token = String(req.body?.id || '').trim();
+  if (!token) return res.status(400).json({ error: 'Invalid undo token' });
   const uid = req.user.id;
+  const row = db.prepare('SELECT payload FROM undo_tokens WHERE user_id=? AND token=?').get(uid, token);
+  if (!row) return res.status(409).json({ error: 'Nothing to undo or undo expired' });
+
+  let snap;
+  try { snap = JSON.parse(row.payload); } catch {
+    db.prepare('DELETE FROM undo_tokens WHERE user_id=?').run(uid);
+    return res.status(500).json({ error: 'Corrupt undo state' });
+  }
+  const { wordId, day, prevProgress, prevDaily, prevDailyWord, prevUser } = snap;
+
   db.transaction(() => {
+    db.prepare('DELETE FROM undo_tokens WHERE user_id=? AND token=?').run(uid, token);
     if (prevProgress) {
       db.prepare('UPDATE progress SET box=?, due=?, correct=?, wrong=?, priority=?, last_rating=? WHERE user_id=? AND word_id=?')
         .run(prevProgress.box, prevProgress.due, prevProgress.correct, prevProgress.wrong, prevProgress.priority ?? 1, prevProgress.last_rating ?? null, uid, wordId);
@@ -793,8 +820,7 @@ app.post('/api/review/undo', auth, (req, res) => {
         db.prepare('UPDATE daily SET reviews=?, correct=?, new_words=?, goal_met=? WHERE user_id=? AND day=?')
           .run(prevDaily.reviews, prevDaily.correct, prevDaily.new_words, prevDaily.goal_met, uid, day);
       } else {
-        db.prepare('UPDATE daily SET reviews=MAX(0,reviews-1), correct=MAX(0,correct-?), new_words=MAX(0,new_words-?) WHERE user_id=? AND day=?')
-          .run(ok ? 1 : 0, isFirstReview ? 1 : 0, uid, day);
+        db.prepare('DELETE FROM daily WHERE user_id=? AND day=?').run(uid, day);
       }
       if (prevDailyWord) {
         db.prepare('UPDATE daily_words SET is_new=?, last_rating=?, reviews=?, updated_at=? WHERE user_id=? AND day=? AND word_id=?')
@@ -807,10 +833,26 @@ app.post('/api/review/undo', auth, (req, res) => {
   res.json({ stats: getStats(uid) });
 });
 
+app.use((err, req, res, next) => {
+  if (err?.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON body' });
+  }
+  console.error(err);
+  if (!res.headersSent) res.status(500).json({ error: 'Internal server error' });
+});
+
 db.prepare('DELETE FROM sessions WHERE expires<?').run(Date.now());
 startImport();
 if (require.main === module) {
-  app.listen(process.env.PORT || 3000, () => console.log('Listening on :' + (process.env.PORT || 3000)));
+  const server = app.listen(process.env.PORT || 3000, () => console.log('Listening on :' + (process.env.PORT || 3000)));
+  const shutdown = () => {
+    server.close(() => {
+      try { db.close(); } catch { /* ignore */ }
+      process.exit(0);
+    });
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
 
 module.exports = app;
