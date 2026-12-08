@@ -10,10 +10,14 @@ const DAY = 86400000;
 const SESSION_MS = 30 * DAY;
 const DAILY_GOAL_BONUS = 50;
 const ALLOWED_TOPICS = new Set(['all', 'food', 'travel', 'home', 'work', 'health']);
+const ALLOWED_TRACKS = new Set(['book', 'levels', 'mix', 'random']);
+const ALLOWED_BANDS = new Set(['all', 'A1-A2', 'B1-B2', 'C1-C2']);
+const ALLOWED_LEVEL_ORDERS = new Set(['rank', 'shuffle', 'random']);
 const CEFR_LEVELS = db.CEFR_LEVELS || ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
 const ALLOWED_LEVELS = new Set(['auto', 'all', ...CEFR_LEVELS]);
+const BOOKS = db.BOOKS || [];
 const THEMA_LIST = db.THEMA_LIST || [];
-const ALLOWED_THEMAS = new Set(['all', ...THEMA_LIST.map(t => t.slug)]);
+const ALLOWED_THEMAS = new Set(['auto', 'all', ...THEMA_LIST.map(t => t.slug)]);
 
 const app = express();
 app.set('trust proxy', 1);
@@ -100,6 +104,7 @@ function formatCard(w) {
     lastRating: w.last_rating ?? null,
     isNew,
     stage: w.stage || (isNew ? 'new' : 'due'),
+    trackSource: w.trackSource || null,
     level: w.level || 'C2',
     rank: w.rank ?? null,
     freq: w.freq ?? null,
@@ -119,16 +124,32 @@ function shuffleInPlace(arr) {
   return arr;
 }
 
-function buildWordFilters({ topic = 'all', thema = 'all', dehet = false } = {}) {
+function bandToLevels(band) {
+  if (band === 'A1-A2') return ['A1', 'A2'];
+  if (band === 'B1-B2') return ['B1', 'B2'];
+  if (band === 'C1-C2') return ['C1', 'C2'];
+  return null;
+}
+
+function buildWordFilters({ topic = 'all', thema = 'all', bookOnly = false, excludeBook = false, levels = null, dehet = false } = {}) {
   const clauses = [];
   const params = [];
-  if (topic !== 'all') {
+  if (topic && topic !== 'all') {
     clauses.push('AND w.topics LIKE ?');
     params.push(`%"${topic}"%`);
   }
-  if (thema !== 'all') {
+  if (thema && thema !== 'all' && thema !== 'auto') {
     clauses.push('AND w.themas LIKE ?');
     params.push(`%"${thema}"%`);
+  } else if (bookOnly) {
+    clauses.push("AND w.themas IS NOT NULL AND w.themas != '[]'");
+  }
+  if (excludeBook) {
+    clauses.push("(w.themas IS NULL OR w.themas = '[]')".replace(/^/, 'AND '));
+  }
+  if (Array.isArray(levels) && levels.length) {
+    clauses.push(`AND w.level IN (${levels.map(() => '?').join(',')})`);
+    params.push(...levels);
   }
   if (dehet) {
     clauses.push("AND (w.pos IS NULL OR w.pos = 'noun') AND w.article IS NOT NULL AND w.article != ''");
@@ -227,6 +248,30 @@ function resolveActiveLevel(levelsBreakdown) {
   return 'C2';
 }
 
+function resolveAutoThema(themasBreakdown) {
+  for (const t of themasBreakdown) {
+    if (t.total > 0 && t.learned / t.total < 0.8) return t.slug;
+  }
+  for (const t of themasBreakdown) {
+    if (t.total > t.learned) return t.slug;
+  }
+  return THEMA_LIST[THEMA_LIST.length - 1]?.slug || 'thema1';
+}
+
+function interleaveTwo(primary, secondary) {
+  const out = [];
+  const total = primary.length + secondary.length;
+  let pi = 0, si = 0;
+  for (let i = 0; i < total; i++) {
+    const wantPrimary = pi < primary.length && (
+      si >= secondary.length ||
+      (pi + 1) / (primary.length + 1) <= (si + 1) / (secondary.length + 1)
+    );
+    out.push(wantPrimary ? primary[pi++] : secondary[si++]);
+  }
+  return out;
+}
+
 function interleavePattern(dueCards, newCards, consolidateCards) {
   const result = [];
   let di = 0, ni = 0;
@@ -243,12 +288,19 @@ function interleavePattern(dueCards, newCards, consolidateCards) {
 app.get('/api/cards', auth, (req, res) => {
   const limit = Math.min(+req.query.limit || 10, 30);
   const exclude = String(req.query.exclude || '').split(',').map(Number).filter(Number.isInteger);
+  const track = ALLOWED_TRACKS.has(req.query.track) ? req.query.track : (req.user.study_track || 'mix');
   const topic = ALLOWED_TOPICS.has(req.query.topic) ? req.query.topic : 'all';
-  const thema = ALLOWED_THEMAS.has(req.query.thema) ? req.query.thema : 'all';
+  const requestedThema = ALLOWED_THEMAS.has(req.query.thema) ? req.query.thema : (req.user.active_thema || 'auto');
   const dehet = req.query.dehet === '1';
   const requestedLevel = ALLOWED_LEVELS.has(req.query.level) ? req.query.level : (req.user.target_level || 'auto');
-  const shuffle = req.query.shuffle !== '0';
-  const order = ['random', 'alpha', 'rank'].includes(req.query.order) ? req.query.order : (shuffle ? 'random' : 'rank');
+  const randomBand = ALLOWED_BANDS.has(req.query.randomBand) ? req.query.randomBand : (req.user.random_band || 'all');
+  const rawMixPct = Number(req.query.mixBookPct);
+  const mixBookPct = Number.isFinite(rawMixPct)
+    ? Math.max(10, Math.min(90, Math.round(rawMixPct)))
+    : (req.user.mix_book_pct ?? 70);
+  const order = ['random', 'alpha', 'rank', 'shuffle'].includes(req.query.order)
+    ? req.query.order
+    : (req.user.level_order || 'shuffle');
   const mode = req.query.mode === 'free' ? 'free' : 'daily';
   const extra = req.query.extra === '1';
 
@@ -256,18 +308,7 @@ app.get('/api/cards', auth, (req, res) => {
   const now = Date.now();
   const day = todayIso();
 
-  const exSql = exclude.length ? `AND w.id NOT IN (${exclude.map(() => '?').join()})` : '';
-  const { filterSql, filterParams } = buildWordFilters({ topic, thema, dehet });
-
-  const levelsBreakdown = getLevelsBreakdown(uid, topic, thema, dehet);
-  const activeLevel = requestedLevel === 'auto'
-    ? resolveActiveLevel(levelsBreakdown)
-    : (CEFR_LEVELS.includes(requestedLevel) ? requestedLevel : null);
-
-  // In 'auto' mode, due/consolidate reviews cover all learned words across any level, while new words target activeLevel
-  const strictLevelSql = CEFR_LEVELS.includes(requestedLevel) ? 'AND w.level = ?' : '';
-  const strictLevelParams = CEFR_LEVELS.includes(requestedLevel) ? [requestedLevel] : [];
-
+  // Compute daily quota if in daily mode
   let batchLimit = limit;
   let maxNewInBatch = limit;
   let maxConsolidateInBatch = limit;
@@ -291,13 +332,39 @@ app.get('/api/cards', auth, (req, res) => {
     maxNewInBatch = Math.min(remNew, batchLimit);
     maxConsolidateInBatch = Math.min(remReviews, batchLimit);
   } else {
-    // In free practice or extra mode, still interleave due cards with new words nicely
     maxNewInBatch = batchLimit;
     maxConsolidateInBatch = batchLimit;
   }
 
+  // Track-specific due/consolidate scope (no conflicting cross-filters!)
+  let dueScopeOpts = { dehet };
+  if (track === 'book') {
+    dueScopeOpts = requestedThema !== 'all' && requestedThema !== 'auto'
+      ? { thema: requestedThema, dehet }
+      : { bookOnly: true, dehet };
+  } else if (track === 'levels') {
+    dueScopeOpts = {
+      topic,
+      levels: CEFR_LEVELS.includes(requestedLevel) ? [requestedLevel] : null,
+      dehet,
+    };
+  } else if (track === 'random') {
+    dueScopeOpts = {
+      topic,
+      levels: bandToLevels(randomBand),
+      dehet,
+    };
+  } else {
+    // 'mix': reviews cover both book and general learned words
+    dueScopeOpts = { dehet };
+  }
+
+  const { filterSql: dueFilterSql, filterParams: dueFilterParams } = buildWordFilters(dueScopeOpts);
+  const exSql = exclude.length ? `AND w.id NOT IN (${exclude.map(() => '?').join()})` : '';
+  const randomizeDue = order === 'random' || order === 'shuffle' || track === 'random';
+
   // Step 1: Fetch due cards (strictly ordered High -> Normal -> Low priority)
-  const duePoolLimit = order === 'random' ? Math.max(batchLimit * 3, 25) : batchLimit;
+  const duePoolLimit = randomizeDue ? Math.max(batchLimit * 3, 25) : batchLimit;
   const due = db.prepare(`
     SELECT w.*, p.box, p.priority, p.last_rating, 0 AS isNew, 'due' AS stage
     FROM progress p
@@ -306,72 +373,169 @@ app.get('/api/cards', auth, (req, res) => {
       AND p.due <= ?
       AND w.globally_skipped = 0
       AND NOT EXISTS(SELECT 1 FROM user_skips us WHERE us.user_id = ? AND us.word_id = w.id)
-      ${strictLevelSql}
-      ${filterSql}
+      ${dueFilterSql}
       ${exSql}
     ORDER BY p.priority DESC, (p.wrong > p.correct) DESC, p.box ASC, p.due ASC
     LIMIT ?
-  `).all(uid, now, uid, ...strictLevelParams, ...filterParams, ...exclude, duePoolLimit);
+  `).all(uid, now, uid, ...dueFilterParams, ...exclude, duePoolLimit);
 
-  if (order === 'random' && due.length > 1) {
-    shuffleWithinPriority(due);
+  if (randomizeDue && due.length > 1) shuffleWithinPriority(due);
+  for (const c of due) {
+    c.trackSource = (c.themas && c.themas !== '[]') ? 'book' : (track === 'random' ? 'random' : 'level');
   }
 
-  // Reserve slots for daily new words so users with many due cards still learn their daily new words
+  // Reserve slots for new words (Random free-practice prioritizes fresh discovery)
+  const newReserveRatio = (track === 'random' && (mode === 'free' || extra)) ? 0.75 : 0.4;
   const reservedNewSlots = maxNewInBatch > 0
-    ? Math.min(maxNewInBatch, due.length > 0 ? Math.max(1, Math.ceil(batchLimit * 0.4)) : batchLimit)
+    ? Math.min(maxNewInBatch, due.length > 0 ? Math.max(1, Math.ceil(batchLimit * newReserveRatio)) : batchLimit)
     : 0;
   let pickedDue = due.slice(0, batchLimit - reservedNewSlots);
 
-  // Step 2: Fetch new words at target level
+  // Helpers to fetch fresh words cleanly per source
+  const fetchFresh = ({ scopeOpts, neededCount, extraExcludeIds = [], freshOrder = 'shuffle', sourceTag = null }) => {
+    if (neededCount <= 0) return [];
+    const allEx = [...exclude, ...extraExcludeIds];
+    const exClause = allEx.length ? `AND w.id NOT IN (${allEx.map(() => '?').join()})` : '';
+    const { filterSql, filterParams } = buildWordFilters(scopeOpts);
+    const isTrueRandom = freshOrder === 'random';
+    const isWindowShuffle = freshOrder === 'shuffle';
+    const poolSize = isWindowShuffle ? Math.max(neededCount * 4, 45) : neededCount;
+    const orderSql = freshOrder === 'alpha'
+      ? 'ORDER BY w.word ASC, w.id ASC'
+      : (isTrueRandom
+        ? 'ORDER BY RANDOM()'
+        : 'ORDER BY (w.rank IS NULL) ASC, w.rank ASC, w.word ASC, w.id ASC');
+
+    const rows = db.prepare(`
+      SELECT w.*, 0 AS box, 1 AS priority, NULL AS last_rating, 1 AS isNew, 'new' AS stage
+      FROM words w
+      WHERE w.globally_skipped = 0
+        AND NOT EXISTS(SELECT 1 FROM progress p WHERE p.user_id = ? AND p.word_id = w.id)
+        AND NOT EXISTS(SELECT 1 FROM user_skips us WHERE us.user_id = ? AND us.word_id = w.id)
+        ${filterSql}
+        ${exClause}
+      ${orderSql}
+      LIMIT ?
+    `).all(uid, uid, ...filterParams, ...allEx, poolSize);
+
+    if (isWindowShuffle && rows.length > 1) shuffleInPlace(rows);
+    const sliced = rows.slice(0, neededCount);
+    for (const c of sliced) c.trackSource = sourceTag;
+    return sliced;
+  };
+
+  const fetchBookFresh = (neededCount, extraExcludeIds = []) => {
+    if (neededCount <= 0) return [];
+    const bookOrder = order === 'alpha' ? 'alpha' : 'random';
+    if (requestedThema === 'auto') {
+      const themasBreakdown = getThemasBreakdown(uid);
+      const autoSlug = resolveAutoThema(themasBreakdown);
+      const startIdx = Math.max(0, THEMA_LIST.findIndex(t => t.slug === autoSlug));
+      const collected = [];
+      for (let i = startIdx; i < THEMA_LIST.length && collected.length < neededCount; i++) {
+        const more = fetchFresh({
+          scopeOpts: { thema: THEMA_LIST[i].slug, dehet },
+          neededCount: neededCount - collected.length,
+          extraExcludeIds: [...extraExcludeIds, ...collected.map(c => c.id)],
+          freshOrder: bookOrder,
+          sourceTag: 'book',
+        });
+        collected.push(...more);
+      }
+      return collected;
+    }
+    return fetchFresh({
+      scopeOpts: requestedThema === 'all' ? { bookOnly: true, dehet } : { thema: requestedThema, dehet },
+      neededCount,
+      extraExcludeIds,
+      freshOrder: bookOrder,
+      sourceTag: 'book',
+    });
+  };
+
+  const fetchLevelFresh = (neededCount, extraExcludeIds = [], preferNonBook = false) => {
+    if (neededCount <= 0) return [];
+    const lvlOrder = ALLOWED_LEVEL_ORDERS.has(order) ? order : 'shuffle';
+    const levelsBreakdown = getLevelsBreakdown(uid, topic, 'all', dehet);
+    const activeLevel = requestedLevel === 'auto'
+      ? resolveActiveLevel(levelsBreakdown)
+      : (CEFR_LEVELS.includes(requestedLevel) ? requestedLevel : null);
+
+    const runLevelQuery = (excludeBookFlag, want, curEx) => {
+      if (want <= 0) return [];
+      if (requestedLevel === 'auto' && activeLevel) {
+        const startIdx = Math.max(0, CEFR_LEVELS.indexOf(activeLevel));
+        const collected = [];
+        for (let i = startIdx; i < CEFR_LEVELS.length && collected.length < want; i++) {
+          const more = fetchFresh({
+            scopeOpts: { topic, levels: [CEFR_LEVELS[i]], excludeBook: excludeBookFlag, dehet },
+            neededCount: want - collected.length,
+            extraExcludeIds: [...curEx, ...collected.map(c => c.id)],
+            freshOrder: lvlOrder,
+            sourceTag: 'level',
+          });
+          collected.push(...more);
+        }
+        return collected;
+      }
+      return fetchFresh({
+        scopeOpts: {
+          topic,
+          levels: CEFR_LEVELS.includes(requestedLevel) ? [requestedLevel] : null,
+          excludeBook: excludeBookFlag,
+          dehet,
+        },
+        neededCount: want,
+        extraExcludeIds: curEx,
+        freshOrder: lvlOrder,
+        sourceTag: 'level',
+      });
+    };
+
+    const first = runLevelQuery(preferNonBook, neededCount, extraExcludeIds);
+    if (preferNonBook && first.length < neededCount) {
+      const fallback = runLevelQuery(false, neededCount - first.length, [...extraExcludeIds, ...first.map(c => c.id)]);
+      first.push(...fallback);
+    }
+    return first;
+  };
+
+  // Step 2: Fetch new words according to the active Study Track
   let pickedFresh = [];
   const desiredNew = Math.min(maxNewInBatch, batchLimit - pickedDue.length);
   if (desiredNew > 0) {
-    const fetchFreshForLevel = (lvl, neededCount, extraExcludeIds) => {
-      const allEx = [...exclude, ...extraExcludeIds];
-      const exClause = allEx.length ? `AND w.id NOT IN (${allEx.map(() => '?').join()})` : '';
-      const lvlClause = lvl ? 'AND w.level = ?' : '';
-      const lvlParams = lvl ? [lvl] : [];
-      const isThemaRandom = order === 'random' && thema !== 'all';
-      const poolSize = order === 'random' ? (isThemaRandom ? neededCount : Math.max(neededCount * 4, 45)) : neededCount;
-      const freshOrderSql = order === 'alpha'
-        ? 'ORDER BY w.word ASC, w.id ASC'
-        : (isThemaRandom
-          ? 'ORDER BY RANDOM()'
-          : 'ORDER BY (w.rank IS NULL) ASC, w.rank ASC, w.word ASC, w.id ASC');
-      const rows = db.prepare(`
-        SELECT w.*, 0 AS box, 1 AS priority, NULL AS last_rating, 1 AS isNew, 'new' AS stage
-        FROM words w
-        WHERE w.globally_skipped = 0
-          AND NOT EXISTS(SELECT 1 FROM progress p WHERE p.user_id = ? AND p.word_id = w.id)
-          AND NOT EXISTS(SELECT 1 FROM user_skips us WHERE us.user_id = ? AND us.word_id = w.id)
-          ${lvlClause}
-          ${filterSql}
-          ${exClause}
-        ${freshOrderSql}
-        LIMIT ?
-      `).all(uid, uid, ...lvlParams, ...filterParams, ...allEx, poolSize);
-      if (order === 'random' && !isThemaRandom && rows.length > 1) shuffleInPlace(rows);
-      return rows.slice(0, neededCount);
-    };
-
-    if (requestedLevel === 'auto' && activeLevel) {
-      // Pull from activeLevel first; if exhausted, cascade through subsequent CEFR levels
-      const startIdx = Math.max(0, CEFR_LEVELS.indexOf(activeLevel));
-      for (let i = startIdx; i < CEFR_LEVELS.length && pickedFresh.length < desiredNew; i++) {
-        const more = fetchFreshForLevel(
-          CEFR_LEVELS[i],
-          desiredNew - pickedFresh.length,
-          pickedFresh.map(c => c.id)
-        );
-        pickedFresh.push(...more);
-      }
+    if (track === 'book') {
+      pickedFresh = fetchBookFresh(desiredNew);
+    } else if (track === 'levels') {
+      pickedFresh = fetchLevelFresh(desiredNew);
+    } else if (track === 'random') {
+      pickedFresh = fetchFresh({
+        scopeOpts: { topic, levels: bandToLevels(randomBand), dehet },
+        neededCount: desiredNew,
+        freshOrder: 'random',
+        sourceTag: 'random',
+      });
     } else {
-      pickedFresh = fetchFreshForLevel(
-        CEFR_LEVELS.includes(requestedLevel) ? requestedLevel : null,
-        desiredNew,
-        []
-      );
+      // 'mix': Smart Mix (Book + Level/Random)
+      const bookTarget = desiredNew === 1
+        ? (crypto.randomInt(100) < mixBookPct ? 1 : 0)
+        : Math.max(1, Math.min(desiredNew - 1, Math.round(desiredNew * (mixBookPct / 100))));
+      const levelTarget = desiredNew - bookTarget;
+
+      const bookFresh = fetchBookFresh(bookTarget);
+      const levelFresh = fetchLevelFresh(levelTarget, bookFresh.map(c => c.id), true);
+
+      // Top up if either side ran short
+      const usedIds = [...bookFresh.map(c => c.id), ...levelFresh.map(c => c.id)];
+      if (bookFresh.length + levelFresh.length < desiredNew) {
+        const deficit = desiredNew - (bookFresh.length + levelFresh.length);
+        if (bookFresh.length < bookTarget) {
+          levelFresh.push(...fetchLevelFresh(deficit, usedIds, false));
+        } else {
+          bookFresh.push(...fetchBookFresh(deficit, usedIds));
+        }
+      }
+      pickedFresh = interleaveTwo(bookFresh, levelFresh);
     }
   }
 
@@ -381,14 +545,13 @@ app.get('/api/cards', auth, (req, res) => {
     pickedDue.push(...due.slice(pickedDue.length, pickedDue.length + extraDueNeeded));
   }
 
-  // Step 3: Consolidation stage — if daily review quota still needs cards (or free mode has no unseen words left),
-  // reinforce recently learned / low-box words
+  // Step 3: Consolidation stage
   let pickedConsolidate = [];
   const neededConsolidate = Math.min(maxConsolidateInBatch, batchLimit - (pickedDue.length + pickedFresh.length));
   if (neededConsolidate > 0) {
     const allUsedIds = [...exclude, ...pickedDue.map(c => c.id), ...pickedFresh.map(c => c.id)];
     const usedClause = allUsedIds.length ? `AND w.id NOT IN (${allUsedIds.map(() => '?').join()})` : '';
-    const consPoolLimit = order === 'random' ? Math.max(neededConsolidate * 3, 25) : neededConsolidate;
+    const consPoolLimit = randomizeDue ? Math.max(neededConsolidate * 3, 25) : neededConsolidate;
 
     const cons = db.prepare(`
       SELECT w.*, p.box, p.priority, p.last_rating, 0 AS isNew, 'consolidate' AS stage
@@ -397,15 +560,17 @@ app.get('/api/cards', auth, (req, res) => {
       WHERE p.user_id = ?
         AND w.globally_skipped = 0
         AND NOT EXISTS(SELECT 1 FROM user_skips us WHERE us.user_id = ? AND us.word_id = w.id)
-        ${strictLevelSql}
-        ${filterSql}
+        ${dueFilterSql}
         ${usedClause}
       ORDER BY p.priority DESC, p.box ASC, (p.wrong > p.correct) DESC, p.due ASC
       LIMIT ?
-    `).all(uid, uid, ...strictLevelParams, ...filterParams, ...allUsedIds, consPoolLimit);
+    `).all(uid, uid, ...dueFilterParams, ...allUsedIds, consPoolLimit);
 
-    if (order === 'random' && cons.length > 1) shuffleWithinPriority(cons);
+    if (randomizeDue && cons.length > 1) shuffleWithinPriority(cons);
     pickedConsolidate = cons.slice(0, neededConsolidate);
+    for (const c of pickedConsolidate) {
+      c.trackSource = (c.themas && c.themas !== '[]') ? 'book' : (track === 'random' ? 'random' : 'level');
+    }
   }
 
   const ordered = interleavePattern(pickedDue, pickedFresh, pickedConsolidate);
@@ -465,21 +630,35 @@ app.get('/api/search', auth, (req, res) => {
   res.json(rows.map(formatCard));
 });
 
-// ---------- daily plan & level settings ----------
+// ---------- daily plan & track settings ----------
 app.post('/api/settings', auth, (req, res) => {
   const uid = req.user.id;
   const rawNew = Number(req.body?.dailyNewGoal);
   const rawRev = Number(req.body?.dailyReviewGoal);
   const rawLvl = String(req.body?.targetLevel || '');
+  const rawTrack = String(req.body?.studyTrack || '');
+  const rawThema = String(req.body?.activeThema || '');
+  const rawMixPct = Number(req.body?.mixBookPct);
+  const rawBand = String(req.body?.randomBand || '');
+  const rawOrder = String(req.body?.levelOrder || '');
 
   const dailyNewGoal = Number.isFinite(rawNew) ? Math.max(1, Math.min(100, Math.round(rawNew))) : req.user.daily_new_goal;
   const dailyReviewGoal = Number.isFinite(rawRev) ? Math.max(dailyNewGoal, Math.min(500, Math.round(rawRev))) : req.user.daily_review_goal;
   const targetLevel = ALLOWED_LEVELS.has(rawLvl) ? rawLvl : req.user.target_level;
+  const studyTrack = ALLOWED_TRACKS.has(rawTrack) ? rawTrack : (req.user.study_track || 'mix');
+  const activeThema = ALLOWED_THEMAS.has(rawThema) ? rawThema : (req.user.active_thema || 'auto');
+  const mixBookPct = Number.isFinite(rawMixPct) ? Math.max(10, Math.min(90, Math.round(rawMixPct))) : (req.user.mix_book_pct ?? 70);
+  const randomBand = ALLOWED_BANDS.has(rawBand) ? rawBand : (req.user.random_band || 'all');
+  const levelOrder = ALLOWED_LEVEL_ORDERS.has(rawOrder) ? rawOrder : (req.user.level_order || 'shuffle');
 
   const day = todayIso();
   db.transaction(() => {
-    db.prepare('UPDATE users SET daily_new_goal=?, daily_review_goal=?, target_level=? WHERE id=?')
-      .run(dailyNewGoal, dailyReviewGoal, targetLevel, uid);
+    db.prepare(`
+      UPDATE users
+      SET daily_new_goal=?, daily_review_goal=?, target_level=?,
+          study_track=?, active_thema=?, mix_book_pct=?, random_band=?, level_order=?
+      WHERE id=?
+    `).run(dailyNewGoal, dailyReviewGoal, targetLevel, studyTrack, activeThema, mixBookPct, randomBand, levelOrder, uid);
     const todayRow = db.prepare('SELECT reviews, new_words FROM daily WHERE user_id=? AND day=?').get(uid, day);
     if (todayRow) {
       const met = (todayRow.new_words >= dailyNewGoal && todayRow.reviews >= dailyReviewGoal) ? 1 : 0;
@@ -548,7 +727,8 @@ app.post('/api/reports/:wordId/resolve', auth, (req, res) => {
 function getStats(uid) {
   const u = db.prepare(`
     SELECT score, streak, best_streak, daily_new_goal, daily_review_goal, target_level,
-           day_streak, best_day_streak, last_study_day, dehet_correct, dehet_wrong
+           day_streak, best_day_streak, last_study_day, dehet_correct, dehet_wrong,
+           study_track, active_thema, mix_book_pct, random_band, level_order
     FROM users WHERE id=?
   `).get(uid);
 
@@ -572,6 +752,7 @@ function getStats(uid) {
   const themas = getThemasBreakdown(uid);
   const autoLevel = resolveActiveLevel(levels);
   const activeLevel = u.target_level === 'auto' ? autoLevel : u.target_level;
+  const autoThema = resolveAutoThema(themas);
 
   const dehetTotal = (u.dehet_correct || 0) + (u.dehet_wrong || 0);
   const dehetAccuracy = dehetTotal ? Math.round((u.dehet_correct / dehetTotal) * 100) : 0;
@@ -609,6 +790,17 @@ function getStats(uid) {
       completedWords: completedWordsToday,
       goalMet,
     },
+    studyConfig: {
+      studyTrack: u.study_track || 'mix',
+      activeThema: u.active_thema || 'auto',
+      autoThema,
+      mixBookPct: u.mix_book_pct ?? 70,
+      randomBand: u.random_band || 'all',
+      levelOrder: u.level_order || 'shuffle',
+      targetLevel: u.target_level || 'auto',
+      activeLevel,
+      autoLevel,
+    },
     dailyPlan: {
       dailyNewGoal: u.daily_new_goal,
       dailyReviewGoal: u.daily_review_goal,
@@ -623,6 +815,7 @@ function getStats(uid) {
       newProgressPct: Math.min(100, Math.round((todayRow.new_words / Math.max(1, u.daily_new_goal)) * 100)),
       reviewProgressPct: Math.min(100, Math.round((todayRow.reviews / Math.max(1, u.daily_review_goal)) * 100)),
     },
+    books: BOOKS,
     levels,
     themas,
     days: db.prepare(`

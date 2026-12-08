@@ -1,7 +1,7 @@
 const Database = require('better-sqlite3');
 const fs = require('fs');
 const path = require('path');
-const { THEMA_LIST, seedThemaWords } = require('./themas');
+const { BOOKS, THEMA_LIST, seedThemaWords } = require('./themas');
 
 const dir = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 fs.mkdirSync(dir, { recursive: true });
@@ -86,7 +86,12 @@ CREATE TABLE IF NOT EXISTS users(
   best_day_streak INTEGER NOT NULL DEFAULT 0,
   last_study_day TEXT,
   dehet_correct INTEGER NOT NULL DEFAULT 0,
-  dehet_wrong INTEGER NOT NULL DEFAULT 0
+  dehet_wrong INTEGER NOT NULL DEFAULT 0,
+  study_track TEXT NOT NULL DEFAULT 'mix',
+  active_thema TEXT NOT NULL DEFAULT 'auto',
+  mix_book_pct INTEGER NOT NULL DEFAULT 70,
+  random_band TEXT NOT NULL DEFAULT 'all',
+  level_order TEXT NOT NULL DEFAULT 'shuffle'
 );
 
 CREATE TABLE IF NOT EXISTS sessions(
@@ -188,6 +193,11 @@ ensureColumns('users', [
   ['last_study_day', 'TEXT'],
   ['dehet_correct', 'INTEGER NOT NULL DEFAULT 0'],
   ['dehet_wrong', 'INTEGER NOT NULL DEFAULT 0'],
+  ['study_track', "TEXT NOT NULL DEFAULT 'mix'"],
+  ['active_thema', "TEXT NOT NULL DEFAULT 'auto'"],
+  ['mix_book_pct', 'INTEGER NOT NULL DEFAULT 70'],
+  ['random_band', "TEXT NOT NULL DEFAULT 'all'"],
+  ['level_order', "TEXT NOT NULL DEFAULT 'shuffle'"],
 ]);
 
 ensureColumns('daily', [
@@ -271,6 +281,7 @@ if (curThemasVer !== THEMAS_VERSION) {
 db.CEFR_LEVELS = CEFR_LEVELS;
 db.LEVELS_VERSION = LEVELS_VERSION;
 db.THEMAS_VERSION = THEMAS_VERSION;
+db.BOOKS = BOOKS;
 db.THEMA_LIST = THEMA_LIST;
 db.seedThemaWords = seedThemaWords;
 db.computeWordLevel = computeWordLevel;

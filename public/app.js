@@ -50,8 +50,26 @@ const T = {
   hintBtn: '💡 Hint',
   retryTypeBtn: '↺ Try typing again',
   chooseArticlePrompt: 'Which article?',
-  filtersTitle: 'Study Filters',
+  filtersTitle: 'Study Track & Filters',
   doneBtn: 'Done',
+  themaAuto: '🎓 Auto Thema',
+  tracks: {
+    mix: '🔀 Smart Mix',
+    book: '📖 Book',
+    levels: '🎓 Levels',
+    random: '🎲 Random',
+  },
+  bands: {
+    all: 'All levels',
+    'A1-A2': 'A1–A2',
+    'B1-B2': 'B1–B2',
+    'C1-C2': 'C1–C2',
+  },
+  levelOrders: {
+    shuffle: '🔀 Smart Shuffle',
+    random: '🎲 True Random',
+    rank: '📋 Freq. Rank',
+  },
   levels: {
     auto: '🎓 Auto Level',
     all: 'All levels',
@@ -82,14 +100,17 @@ let showDetails = localStorage.showDetails !== '0';
 let showHints = localStorage.showHints !== '0';
 let currentUser = '';
 let tab = localStorage.tab || 'study';
+let studyTrack = ['book', 'levels', 'mix', 'random'].includes(localStorage.studyTrack) ? localStorage.studyTrack : 'mix';
 let topic = localStorage.topic || 'all';
-let thema = localStorage.thema || 'all';
+let thema = localStorage.thema || 'auto';
 let level = localStorage.level || 'auto';
+let mixBookPct = Number(localStorage.mixBookPct) || 70;
+let randomBand = localStorage.randomBand || 'all';
+let levelOrder = ['shuffle', 'random', 'rank'].includes(localStorage.levelOrder) ? localStorage.levelOrder : 'shuffle';
 let dehetOnly = localStorage.dehetOnly === '1';
 let practiceMode = localStorage.practiceMode === 'type' ? 'type' : 'flashcard';
 let studyMode = localStorage.studyMode === 'free' ? 'free' : 'daily';
 let extraPractice = false;
-let shuffle = localStorage.shuffle !== '0';
 let themaOrder = localStorage.themaOrder === 'alpha' ? 'alpha' : 'random';
 
 let activeModal = null; // null | 'filters' | 'search'
@@ -216,11 +237,27 @@ function resetQueue() {
   card = null;
 }
 
+function syncStudyConfig(sc) {
+  if (!sc) return;
+  if (sc.studyTrack) studyTrack = localStorage.studyTrack = sc.studyTrack;
+  if (sc.activeThema) thema = localStorage.thema = sc.activeThema;
+  if (sc.targetLevel) level = localStorage.level = sc.targetLevel;
+  if (sc.mixBookPct) mixBookPct = localStorage.mixBookPct = sc.mixBookPct;
+  if (sc.randomBand) randomBand = localStorage.randomBand = sc.randomBand;
+  if (sc.levelOrder) levelOrder = localStorage.levelOrder = sc.levelOrder;
+}
+
+async function persistStudyConfig(patch) {
+  try {
+    const res = await api('settings', patch);
+    stats = res.stats;
+    syncStudyConfig(stats.studyConfig);
+  } catch { /* ignore */ }
+}
+
 async function start() {
   stats = await api('stats');
-  if (stats.dailyPlan?.targetLevel) {
-    level = localStorage.level = stats.dailyPlan.targetLevel;
-  }
+  syncStudyConfig(stats.studyConfig);
   resetQueue();
   showingReports = false; reporting = false; activeModal = null; extraPractice = false;
   dailyWordsLoaded = false;
@@ -236,18 +273,22 @@ async function fill() {
   if (fillPromise) return fillPromise;
   const epoch = queueEpoch;
   const exclude = [card, ...queue].filter(Boolean).map(c => c.id);
-  const order = thema !== 'all' ? themaOrder : (shuffle ? 'random' : 'rank');
+  const order = studyTrack === 'book'
+    ? themaOrder
+    : (studyTrack === 'random' ? 'random' : levelOrder);
   const qs = new URLSearchParams({
     limit: '10',
     exclude: exclude.join(','),
+    track: studyTrack,
     topic,
     thema,
     dehet: dehetOnly ? '1' : '0',
     level,
+    mixBookPct: String(mixBookPct),
+    randomBand,
     mode: studyMode,
     extra: extraPractice ? '1' : '0',
     order,
-    shuffle: order === 'random' ? '1' : '0',
   });
   fillPromise = api(`cards?${qs}`)
     .then(cards => {
@@ -615,8 +656,17 @@ function priorityBadgeHtml(c) {
 
 function filterControlsHtml(isModal = false) {
   const dp = stats.dailyPlan;
+  const sc = stats.studyConfig;
   const themaList = stats.themas || [];
-  const themaOpts = `<option value="all"${thema === 'all' ? ' selected' : ''}>📚 ${esc(t('themaAll'))}</option>` +
+  const autoThemaMeta = themaList.find(th => th.slug === sc?.autoThema);
+  const autoThemaLabel = autoThemaMeta ? `${t('themaAuto')} (T${autoThemaMeta.num})` : t('themaAuto');
+
+  const trackButtons = ['mix', 'book', 'levels', 'random']
+    .map(k => `<button type="button" class="track-btn ${studyTrack === k ? 'active' : ''}" data-act="set-track" data-track="${k}">${t('tracks')[k]}</button>`)
+    .join('');
+
+  const themaOpts = `<option value="auto"${thema === 'auto' ? ' selected' : ''}>${esc(autoThemaLabel)}</option>` +
+    `<option value="all"${thema === 'all' ? ' selected' : ''}>📚 All Book Words</option>` +
     themaList.map(th => `<option value="${esc(th.slug)}"${thema === th.slug ? ' selected' : ''}>${esc(th.icon)} ${esc(th.title)} (${th.total})</option>`).join('');
 
   const levelOpts = Object.entries(t('levels'))
@@ -630,18 +680,53 @@ function filterControlsHtml(isModal = false) {
     .map(([k, label]) => `<option value="${k}"${topic === k ? ' selected' : ''}>${esc(label)}</option>`)
     .join('');
 
-  const orderBtn = thema !== 'all'
-    ? `<button type="button" class="toggle-chip active" data-act="toggle-thema-order">${themaOrder === 'alpha' ? '🔤 Order: A–Z' : '🎲 Order: Random'}</button>`
-    : `<button type="button" class="toggle-chip ${shuffle ? 'active' : ''}" data-act="toggle-shuffle">${t(shuffle ? 'shuffleOn' : 'shuffleOff')}</button>`;
+  let trackControls = '';
+  if (studyTrack === 'book') {
+    trackControls = `
+      <select class="filter-thema" aria-label="Book Thema">${themaOpts}</select>
+      <div class="chip-row">
+        <button type="button" class="toggle-chip ${dehetOnly ? 'active-dehet' : ''}" data-act="toggle-dehet">${t('dehetFilter')}</button>
+        <button type="button" class="toggle-chip active" data-act="toggle-thema-order">${themaOrder === 'alpha' ? '🔤 A–Z' : '🎲 Random'}</button>
+      </div>`;
+  } else if (studyTrack === 'levels') {
+    const orderPills = ['shuffle', 'random', 'rank']
+      .map(o => `<button type="button" class="${levelOrder === o ? 'active' : ''}" data-act="set-level-order" data-order="${o}">${t('levelOrders')[o]}</button>`)
+      .join('');
+    trackControls = `
+      <select class="filter-level" aria-label="Difficulty level">${levelOpts}</select>
+      <select class="filter-topic" aria-label="Topic">${topicOpts}</select>
+      <div class="segmented full compact-seg" role="group" aria-label="Word order">${orderPills}</div>
+      <div class="chip-row">
+        <button type="button" class="toggle-chip ${dehetOnly ? 'active-dehet' : ''}" data-act="toggle-dehet">${t('dehetFilter')}</button>
+      </div>`;
+  } else if (studyTrack === 'random') {
+    const bandPills = Object.entries(t('bands'))
+      .map(([k, lbl]) => `<button type="button" class="${randomBand === k ? 'active' : ''}" data-act="set-random-band" data-band="${k}">${esc(lbl)}</button>`)
+      .join('');
+    trackControls = `
+      <div class="band-grid" role="group" aria-label="Difficulty band">${bandPills}</div>
+      <select class="filter-topic" aria-label="Topic">${topicOpts}</select>
+      <div class="chip-row">
+        <button type="button" class="toggle-chip ${dehetOnly ? 'active-dehet' : ''}" data-act="toggle-dehet">${t('dehetFilter')}</button>
+      </div>`;
+  } else {
+    // Smart Mix (Book + Levels/Random)
+    const ratioPills = [[70, '70% Book'], [50, '50 / 50'], [30, '30% Book']]
+      .map(([pctVal, lbl]) => `<button type="button" class="${mixBookPct === pctVal ? 'active' : ''}" data-act="set-mix-pct" data-pct="${pctVal}">${lbl}</button>`)
+      .join('');
+    trackControls = `
+      <select class="filter-thema" aria-label="Book Thema">${themaOpts}</select>
+      <select class="filter-level" aria-label="Difficulty level">${levelOpts}</select>
+      <div class="segmented full compact-seg" role="group" aria-label="Book to level mix ratio">${ratioPills}</div>
+      <div class="chip-row">
+        <button type="button" class="toggle-chip ${dehetOnly ? 'active-dehet' : ''}" data-act="toggle-dehet">${t('dehetFilter')}</button>
+        <button type="button" class="toggle-chip active" data-act="cycle-level-order">${t('levelOrders')[levelOrder] || '🔀 Smart Shuffle'}</button>
+      </div>`;
+  }
 
   return `<div class="filter-stack">
-    <select class="filter-thema" aria-label="Thema">${themaOpts}</select>
-    <select class="filter-level" aria-label="Difficulty level">${levelOpts}</select>
-    <select class="filter-topic" aria-label="Topic">${topicOpts}</select>
-    <div class="chip-row">
-      <button type="button" class="toggle-chip ${dehetOnly ? 'active-dehet' : ''}" data-act="toggle-dehet">${t('dehetFilter')}</button>
-      ${orderBtn}
-    </div>
+    <div class="track-grid" role="group" aria-label="Study track">${trackButtons}</div>
+    ${trackControls}
     ${isModal ? `<button type="button" class="primary" data-act="close-modal">${t('doneBtn')}</button>` : ''}
   </div>`;
 }
@@ -706,13 +791,24 @@ function dailyRailHtml() {
 
 function mobileStudyBarHtml() {
   const dp = stats.dailyPlan;
+  const sc = stats.studyConfig;
   const pct = dp ? Math.round((dp.newProgressPct + dp.reviewProgressPct) / 2) : 0;
-  const thInfo = (stats.themas || []).find(x => x.slug === thema);
-  const activeSummary = [
-    thInfo ? `${thInfo.icon} T${thInfo.num}` : t('themaAll'),
-    level === 'auto' ? `🎓 ${dp?.autoLevel || 'Auto'}` : level,
-    dehetOnly ? '🏷️ de/het' : null,
-  ].filter(Boolean).join(' · ');
+  const themaSlug = thema === 'auto' ? sc?.autoThema : thema;
+  const thInfo = (stats.themas || []).find(x => x.slug === themaSlug);
+  const lvlShort = level === 'auto' ? (dp?.autoLevel || 'Auto') : level;
+
+  let trackSummary = t('tracks')[studyTrack] || '🔀 Smart Mix';
+  if (studyTrack === 'book') {
+    trackSummary = `📖 ${thInfo ? `T${thInfo.num}` : 'All Book'}`;
+  } else if (studyTrack === 'levels') {
+    trackSummary = `🎓 ${lvlShort}`;
+  } else if (studyTrack === 'random') {
+    trackSummary = `🎲 ${t('bands')[randomBand] || 'All'}`;
+  } else {
+    trackSummary = `🔀 ${mixBookPct}% ${thInfo ? `T${thInfo.num}` : 'Book'} + ${lvlShort}`;
+  }
+
+  const activeSummary = [trackSummary, dehetOnly ? '🏷️ de/het' : null].filter(Boolean).join(' · ');
 
   return `<div class="mobile-study-bar">
     <div class="mob-strip">
@@ -775,8 +871,16 @@ function cardBadgesHtml(c) {
     : (c.stage === 'consolidate'
       ? `<span class="pill stage-pill">${t('stageConsolidate')} · ${t('boxLabel')} ${c.box}</span>`
       : `<span class="pill stage-pill">${t('stageDue')} · ${t('boxLabel')} ${c.box}</span>`);
+  let sourceBadge = '';
+  if (studyTrack === 'mix' && c.trackSource) {
+    sourceBadge = c.trackSource === 'book'
+      ? '<span class="pill source-pill source-book">📖 Book</span>'
+      : '<span class="pill source-pill source-level">🎓 General</span>';
+  } else if (studyTrack === 'random') {
+    sourceBadge = '<span class="pill source-pill source-random">🎲 Random</span>';
+  }
   const levelBadge = `<span class="pill level-badge level-${esc(c.level || 'C2')}">${esc(c.level || 'C2')}</span>`;
-  return `${levelBadge}${stageBadge}${priorityBadgeHtml(c)}${themaBadges}${topicBadges}`;
+  return `${levelBadge}${stageBadge}${sourceBadge}${priorityBadgeHtml(c)}${themaBadges}${topicBadges}`;
 }
 
 function cardBackDetailsHtml(c) {
@@ -1059,17 +1163,28 @@ function curriculumTabHtml() {
     </button>`;
   }).join('');
 
+  const autoThemaSlug = s.studyConfig?.autoThema || 'thema1';
+  const autoThemaMeta = (s.themas || []).find(x => x.slug === autoThemaSlug);
+  const autoThemaBtnLabel = autoThemaMeta ? `▶ Auto Book (T${autoThemaMeta.num})` : '▶ Auto Book';
+
   return `
     <section class="panel">
-      <div class="panel-head">
+      <div class="panel-head wrap-head">
         <h2>${t('themasTitle')}</h2>
-        ${thema !== 'all' ? `<button type="button" class="small-btn" data-act="study-thema" data-slug="all">Reset to All</button>` : ''}
+        <div class="row-actions">
+          <button type="button" class="small-btn primary" data-act="study-thema" data-slug="auto">${esc(autoThemaBtnLabel)}</button>
+          <button type="button" class="small-btn ${studyTrack === 'mix' ? 'active' : ''}" data-act="launch-track" data-track="mix">🔀 Smart Mix</button>
+          <button type="button" class="small-btn ${studyTrack === 'random' ? 'active' : ''}" data-act="launch-track" data-track="random">🎲 Random</button>
+        </div>
       </div>
       <div class="themas-grid">${themasGrid}</div>
     </section>
     ${inspectorHtml}
     <section class="panel">
-      <h2>${t('levelsTitle')}</h2>
+      <div class="panel-head wrap-head">
+        <h2>${t('levelsTitle')}</h2>
+        <button type="button" class="small-btn ${studyTrack === 'levels' && level === 'auto' ? 'active' : ''}" data-act="select-level" data-level="auto">🎓 Auto Level (${esc(s.dailyPlan?.autoLevel || 'A1')})</button>
+      </div>
       <div class="levels-grid">${levelsHtml}</div>
     </section>
   `;
@@ -1275,12 +1390,25 @@ function settingsTabHtml() {
       </div>
       <div class="setting-row">
         <div class="setting-info">
-          <strong>All-words queue order</strong>
-          <span>Windowed shuffle or strict frequency rank order</span>
+          <strong>Level &amp; Mix word order</strong>
+          <span>Smart Shuffle (top tier), True Random, or Frequency Rank</span>
         </div>
-        <button type="button" class="setting-ctrl ${shuffle ? 'active' : ''}" data-act="toggle-shuffle">
-          ${t(shuffle ? 'shuffleOn' : 'shuffleOff')}
-        </button>
+        <div class="segmented setting-ctrl" role="group" aria-label="Level word order">
+          <button type="button" class="${levelOrder === 'shuffle' ? 'active' : ''}" data-act="set-level-order" data-order="shuffle">🔀 Shuffle</button>
+          <button type="button" class="${levelOrder === 'random' ? 'active' : ''}" data-act="set-level-order" data-order="random">🎲 Random</button>
+          <button type="button" class="${levelOrder === 'rank' ? 'active' : ''}" data-act="set-level-order" data-order="rank">📋 Rank</button>
+        </div>
+      </div>
+      <div class="setting-row">
+        <div class="setting-info">
+          <strong>Smart Mix ratio</strong>
+          <span>Balance between Book Thema words and CEFR Level words</span>
+        </div>
+        <div class="segmented setting-ctrl" role="group" aria-label="Smart Mix ratio">
+          <button type="button" class="${mixBookPct === 70 ? 'active' : ''}" data-act="set-mix-pct" data-pct="70">70/30</button>
+          <button type="button" class="${mixBookPct === 50 ? 'active' : ''}" data-act="set-mix-pct" data-pct="50">50/50</button>
+          <button type="button" class="${mixBookPct === 30 ? 'active' : ''}" data-act="set-mix-pct" data-pct="30">30/70</button>
+        </div>
       </div>
     </section>
 
@@ -1436,26 +1564,15 @@ document.addEventListener('change', async e => {
     await next();
   } else if (e.target.classList.contains('filter-thema')) {
     thema = localStorage.thema = e.target.value;
-    if (thema !== 'all') {
-      topic = localStorage.topic = 'all';
-      if (level !== 'auto' && level !== 'all') {
-        level = localStorage.level = 'all';
-      }
-    }
     if (stats?.dailyPlan?.goalMet) extraPractice = true;
     resetQueue();
+    await persistStudyConfig({ activeThema: thema });
     await next();
   } else if (e.target.classList.contains('filter-level')) {
     level = localStorage.level = e.target.value;
-    if (level !== 'auto' && level !== 'all' && thema !== 'all') {
-      thema = localStorage.thema = 'all';
-    }
     if (stats?.dailyPlan?.goalMet) extraPractice = true;
     resetQueue();
-    try {
-      const res = await api('settings', { targetLevel: level });
-      stats = res.stats;
-    } catch { /* ignore */ }
+    await persistStudyConfig({ targetLevel: level });
     await next();
   }
 });
@@ -1614,10 +1731,61 @@ document.addEventListener('click', async e => {
     themaOrder = localStorage.themaOrder = el.dataset.order === 'alpha' ? 'alpha' : 'random';
     resetQueue();
     await next();
-  } else if (act === 'toggle-shuffle') {
-    shuffle = !shuffle;
-    localStorage.shuffle = shuffle ? '1' : '0';
+  } else if (act === 'set-track') {
+    const picked = el.dataset.track;
+    if (['book', 'levels', 'mix', 'random'].includes(picked) && picked !== studyTrack) {
+      studyTrack = localStorage.studyTrack = picked;
+      if (stats?.dailyPlan?.goalMet) extraPractice = true;
+      resetQueue();
+      await persistStudyConfig({ studyTrack });
+      await next();
+      if (activeModal === 'filters') renderModals();
+    }
+  } else if (act === 'launch-track') {
+    const picked = el.dataset.track;
+    if (['book', 'levels', 'mix', 'random'].includes(picked)) {
+      studyTrack = localStorage.studyTrack = picked;
+      tab = localStorage.tab = 'study';
+      showingReports = false;
+      if (stats?.dailyPlan?.goalMet) extraPractice = true;
+      resetQueue();
+      await persistStudyConfig({ studyTrack });
+      updateChrome();
+      await next();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  } else if (act === 'set-mix-pct') {
+    const pctVal = Number(el.dataset.pct);
+    if (Number.isFinite(pctVal)) {
+      mixBookPct = localStorage.mixBookPct = Math.max(10, Math.min(90, Math.round(pctVal)));
+      resetQueue();
+      await persistStudyConfig({ mixBookPct });
+      await next();
+      if (activeModal === 'filters') renderModals();
+    }
+  } else if (act === 'set-random-band') {
+    const band = el.dataset.band;
+    if (['all', 'A1-A2', 'B1-B2', 'C1-C2'].includes(band)) {
+      randomBand = localStorage.randomBand = band;
+      resetQueue();
+      await persistStudyConfig({ randomBand });
+      await next();
+      if (activeModal === 'filters') renderModals();
+    }
+  } else if (act === 'set-level-order') {
+    const ord = el.dataset.order;
+    if (['shuffle', 'random', 'rank'].includes(ord)) {
+      levelOrder = localStorage.levelOrder = ord;
+      resetQueue();
+      await persistStudyConfig({ levelOrder });
+      await next();
+      if (activeModal === 'filters') renderModals();
+    }
+  } else if (act === 'cycle-level-order') {
+    const cycle = ['shuffle', 'random', 'rank'];
+    levelOrder = localStorage.levelOrder = cycle[(cycle.indexOf(levelOrder) + 1) % cycle.length];
     resetQueue();
+    await persistStudyConfig({ levelOrder });
     await next();
     if (activeModal === 'filters') renderModals();
   } else if (act === 'toggle-study-mode') {
@@ -1648,19 +1816,16 @@ document.addEventListener('click', async e => {
     dailyWordsFilter = el.dataset.filter || 'all';
     render();
   } else if (act === 'study-thema') {
-    thema = localStorage.thema = el.dataset.slug || 'all';
-    if (thema !== 'all') {
-      topic = localStorage.topic = 'all';
-      if (level !== 'auto' && level !== 'all') {
-        level = localStorage.level = 'all';
-      }
-    }
+    thema = localStorage.thema = el.dataset.slug || 'auto';
+    studyTrack = localStorage.studyTrack = 'book';
     tab = localStorage.tab = 'study';
     showingReports = false;
     if (stats?.dailyPlan?.goalMet) extraPractice = true;
     resetQueue();
+    await persistStudyConfig({ studyTrack: 'book', activeThema: thema });
     updateChrome();
     await next();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   } else if (act === 'open-thema-words') {
     await openThemaWordList(el.dataset.slug);
   } else if (act === 'close-thema-words') {
@@ -1684,14 +1849,11 @@ document.addEventListener('click', async e => {
     const picked = el.dataset.level;
     if (picked) {
       level = localStorage.level = picked;
-      if (thema !== 'all') thema = localStorage.thema = 'all';
+      studyTrack = localStorage.studyTrack = 'levels';
       tab = localStorage.tab = 'study';
       if (stats?.dailyPlan?.goalMet) extraPractice = true;
       resetQueue();
-      try {
-        const res = await api('settings', { targetLevel: level });
-        stats = res.stats;
-      } catch { /* ignore */ }
+      await persistStudyConfig({ studyTrack: 'levels', targetLevel: level });
       updateChrome();
       await next();
       window.scrollTo({ top: 0, behavior: 'smooth' });
