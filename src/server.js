@@ -6,14 +6,16 @@ const fsrs = require('./fsrs');
 const { getDeHetRuleHint, VERBS, SENTENCES, CONFUSABLES } = require('./dutch');
 const { startImport, importStatus } = require('./import');
 const {
-  ENABLE_RBAC,
-  ENABLE_PASSWORD_RESET,
+  getConfig,
+  getPublicConfig,
+  saveConfig,
   securityHeaders,
   createRateLimiter,
   effectiveRole,
   requireRole,
+  requireAdmin,
 } = require('./security');
-const { isOidcEnabled, OIDC_PROVIDER_NAME, registerOidcRoutes } = require('./oauth');
+const { isOidcEnabled, registerOidcRoutes } = require('./oauth');
 
 const BOX_DAYS = [0, 1, 3, 7, 14, 30, 60];
 const MASTERED_BOX = 5;
@@ -56,19 +58,21 @@ function auth(req, res, next) {
 }
 
 app.get('/api/auth/config', (req, res) => {
+  const cfg = getConfig();
   res.json({
-    allowRegistration: process.env.ALLOW_REGISTRATION !== 'false',
+    allowRegistration: cfg.allowRegistration,
     oidcEnabled: isOidcEnabled(),
-    oidcProviderName: OIDC_PROVIDER_NAME,
-    passwordResetEnabled: ENABLE_PASSWORD_RESET,
-    rbacEnabled: ENABLE_RBAC,
+    oidcProviderName: cfg.oidcProviderName,
+    passwordResetEnabled: cfg.enablePasswordReset,
+    rbacEnabled: cfg.enableRbac,
+    allowCustomWords: cfg.allowCustomWords,
   });
 });
 
 registerOidcRoutes(app, db, login);
 
 app.post('/api/register', authLimiter, (req, res) => {
-  if (process.env.ALLOW_REGISTRATION === 'false') return res.status(403).json({ error: 'Registration is disabled' });
+  if (!getConfig().allowRegistration) return res.status(403).json({ error: 'Registration is disabled' });
   const { username, password } = req.body || {};
   if (!/^[\w.-]{3,32}$/.test(username || '')) return res.status(400).json({ error: 'Username: 3-32 letters, digits, . _ -' });
   if (typeof password !== 'string' || password.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters' });
@@ -101,17 +105,20 @@ app.post('/api/logout', (req, res) => {
 });
 
 app.get('/api/me', auth, (req, res) => {
+  const cfg = getConfig();
   const role = effectiveRole(req.user);
   res.json({
     username: req.user.username,
     role,
-    canModerate: !ENABLE_RBAC || ['admin', 'moderator'].includes(role),
+    canModerate: !cfg.enableRbac || ['admin', 'moderator'].includes(role),
+    allowCustomWords: cfg.allowCustomWords || ['admin', 'moderator'].includes(role),
   });
 });
 
-// Optional password reset flow (enabled only when ENABLE_PASSWORD_RESET=true)
+// Optional password reset flow (enabled when enablePasswordReset is true)
 app.post('/api/auth/reset-request', authLimiter, async (req, res) => {
-  if (!ENABLE_PASSWORD_RESET) return res.status(404).json({ error: 'Password reset is not enabled' });
+  const cfg = getConfig();
+  if (!cfg.enablePasswordReset) return res.status(404).json({ error: 'Password reset is not enabled' });
   const username = String(req.body?.username || '').trim();
   const u = username && db.prepare('SELECT id, username FROM users WHERE username=?').get(username);
   if (u) {
@@ -120,8 +127,8 @@ app.post('/api/auth/reset-request', authLimiter, async (req, res) => {
     db.prepare('DELETE FROM reset_tokens WHERE user_id=? OR expires<=?').run(u.id, Date.now());
     db.prepare('INSERT INTO reset_tokens(token, user_id, expires) VALUES(?,?,?)').run(token, u.id, expires);
     console.log(`[password-reset] User "${u.username}" reset token (valid 30m): ${token}`);
-    if (process.env.RESET_WEBHOOK_URL) {
-      fetch(process.env.RESET_WEBHOOK_URL, {
+    if (cfg.resetWebhookUrl) {
+      fetch(cfg.resetWebhookUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: u.username, token, expiresAt: new Date(expires).toISOString() }),
@@ -132,7 +139,7 @@ app.post('/api/auth/reset-request', authLimiter, async (req, res) => {
 });
 
 app.post('/api/auth/reset-confirm', authLimiter, (req, res) => {
-  if (!ENABLE_PASSWORD_RESET) return res.status(404).json({ error: 'Password reset is not enabled' });
+  if (!getConfig().enablePasswordReset) return res.status(404).json({ error: 'Password reset is not enabled' });
   const token = String(req.body?.token || '').trim();
   const password = req.body?.password;
   if (!token || typeof password !== 'string' || password.length < 8) {
@@ -149,16 +156,86 @@ app.post('/api/auth/reset-confirm', authLimiter, (req, res) => {
   res.json({ ok: true });
 });
 
-// Optional admin role management (enabled when ENABLE_RBAC=true)
-app.post('/api/admin/role', auth, requireRole('admin'), (req, res) => {
+// ---------- admin panel APIs (always require admin role) ----------
+function getAdminOverview() {
+  const users = db.prepare(`
+    SELECT u.id, u.username, u.role, u.score, u.day_streak AS dayStreak, u.last_study_day AS lastStudyDay,
+           (SELECT COUNT(*) FROM progress p WHERE p.user_id = u.id) AS learned
+    FROM users u
+    ORDER BY u.id ASC
+  `).all().map(u => ({
+    ...u,
+    effectiveRole: effectiveRole(u),
+  }));
+  return {
+    config: getPublicConfig(),
+    users,
+    importStatus: importStatus(),
+    totalWords: db.prepare('SELECT COUNT(*) n FROM words WHERE globally_skipped = 0').get().n,
+  };
+}
+
+app.get('/api/admin/overview', auth, requireAdmin, (req, res) => {
+  res.json(getAdminOverview());
+});
+
+app.post('/api/admin/config', auth, requireAdmin, (req, res) => {
+  saveConfig(req.body || {});
+  res.json(getAdminOverview());
+});
+
+app.post('/api/admin/role', auth, requireAdmin, (req, res) => {
   const username = String(req.body?.username || '').trim();
   const role = String(req.body?.role || '').trim();
   if (!username || !['admin', 'moderator', 'learner'].includes(role)) {
     return res.status(400).json({ error: 'Invalid username or role (admin|moderator|learner)' });
   }
-  const info = db.prepare('UPDATE users SET role=? WHERE username=?').run(role, username);
+  const target = db.prepare('SELECT id, username, role FROM users WHERE username=?').get(username);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+  if (effectiveRole(target) === 'admin' && role !== 'admin') {
+    const allUsers = db.prepare('SELECT username, role FROM users').all();
+    const adminCount = allUsers.filter(u => effectiveRole(u) === 'admin').length;
+    if (adminCount <= 1) return res.status(400).json({ error: 'Cannot demote the last remaining admin' });
+  }
+  db.prepare('UPDATE users SET role=? WHERE id=?').run(role, target.id);
+  res.json({ ok: true, overview: getAdminOverview() });
+});
+
+app.post('/api/admin/user-reset', auth, requireAdmin, (req, res) => {
+  const userId = Number(req.body?.userId);
+  const newPassword = req.body?.newPassword;
+  if (!Number.isInteger(userId)) return res.status(400).json({ error: 'Invalid user ID' });
+  const target = db.prepare('SELECT id, username FROM users WHERE id=?').get(userId);
+  if (!target) return res.status(404).json({ error: 'User not found' });
+
+  if (typeof newPassword === 'string' && newPassword.length >= 8) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    db.transaction(() => {
+      db.prepare('UPDATE users SET salt=?, hash=? WHERE id=?').run(salt, hashPw(newPassword, salt), target.id);
+      db.prepare('DELETE FROM sessions WHERE user_id=?').run(target.id);
+    })();
+    return res.json({ ok: true, username: target.username, mode: 'direct' });
+  }
+
+  const token = crypto.randomBytes(24).toString('hex');
+  const expires = Date.now() + 30 * 60 * 1000;
+  db.prepare('DELETE FROM reset_tokens WHERE user_id=? OR expires<=?').run(target.id, Date.now());
+  db.prepare('INSERT INTO reset_tokens(token, user_id, expires) VALUES(?,?,?)').run(token, target.id, expires);
+  res.json({ ok: true, username: target.username, mode: 'token', token });
+});
+
+app.delete('/api/admin/users/:id', auth, requireAdmin, (req, res) => {
+  const userId = Number(req.params.id);
+  if (!Number.isInteger(userId)) return res.status(400).json({ error: 'Invalid user ID' });
+  if (userId === req.user.id) return res.status(400).json({ error: 'You cannot delete your own account' });
+  const info = db.prepare('DELETE FROM users WHERE id=?').run(userId);
   if (!info.changes) return res.status(404).json({ error: 'User not found' });
-  res.json({ ok: true, username, role });
+  res.json({ ok: true, overview: getAdminOverview() });
+});
+
+app.post('/api/admin/import', auth, requireAdmin, (req, res) => {
+  startImport(true);
+  res.json({ ok: true, overview: getAdminOverview() });
 });
 
 // ---------- import status ----------
@@ -729,6 +806,10 @@ app.post('/api/lab/score', auth, (req, res) => {
 });
 
 app.post('/api/words/custom', auth, (req, res) => {
+  const cfg = getConfig();
+  if (!cfg.allowCustomWords && !['admin', 'moderator'].includes(effectiveRole(req.user))) {
+    return res.status(403).json({ error: 'Adding custom words is disabled by the admin.' });
+  }
   const rawWord = String(req.body?.word || '').trim().toLowerCase();
   const rawGloss = String(req.body?.gloss || '').trim();
   const rawArt = String(req.body?.article || '').trim().toLowerCase();

@@ -615,3 +615,16 @@ kbd { font:600 .72rem ui-monospace,monospace; background:var(--surface); border:
 .trap-card.open { border-color:var(--accent); background:var(--panel); }
 .trap-head { display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:1.02rem; }
 .trap-body { border-top:1px dashed var(--line); padding-top:8px; font-size:.9rem; }
+
+/* Admin Panel */
+.admin-field { display:grid; gap:4px; font-size:.82rem; color:var(--muted); }
+.admin-field input { width:100%; font-size:.9rem; }
+.admin-users-list { display:grid; }
+.admin-user-row {
+  display:flex; justify-content:space-between; align-items:center; gap:12px;
+  padding:10px 0; border-top:1px solid var(--line); flex-wrap:wrap;
+}
+.admin-user-row:first-child { border-top:none; padding-top:0; }
+.admin-user-info { display:grid; gap:2px; min-width:140px; }
+.admin-user-actions { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.admin-role-select { font-size:.84rem; padding:.35em .65em; min-height:34px; }

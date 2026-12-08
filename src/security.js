@@ -1,11 +1,8 @@
-// Optional production hardening middleware (zero external dependencies).
-// All features are opt-in via environment variables so personal/fan-made installs stay frictionless.
+// Live runtime configuration & optional production hardening middleware (zero external dependencies).
+// Settings default to environment variables and can be overridden live from the Admin Panel (persisted in SQLite `meta`).
 
-const ENABLE_HARDENING = process.env.ENABLE_HARDENING === 'true';
-const ENABLE_RBAC = process.env.ENABLE_RBAC === 'true';
-const ENABLE_PASSWORD_RESET = process.env.ENABLE_PASSWORD_RESET === 'true';
-const RATE_LIMIT_WINDOW_MS = (+process.env.RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000);
-const RATE_LIMIT_MAX = (+process.env.RATE_LIMIT_MAX || 25);
+const db = require('./db');
+
 const ADMIN_USERS = new Set(
   String(process.env.ADMIN_USERS || '')
     .split(',')
@@ -13,8 +10,98 @@ const ADMIN_USERS = new Set(
     .filter(Boolean)
 );
 
+const RATE_LIMIT_WINDOW_MS = (+process.env.RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000);
+
+const getMeta = k => db.prepare('SELECT value FROM meta WHERE key=?').get(k)?.value;
+const setMeta = (k, v) => db.prepare('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, String(v));
+
+function readBool(metaKey, envVal, fallback) {
+  const stored = getMeta(metaKey);
+  if (stored === 'true' || stored === '1') return true;
+  if (stored === 'false' || stored === '0') return false;
+  if (envVal === 'true' || envVal === '1') return true;
+  if (envVal === 'false' || envVal === '0') return false;
+  return fallback;
+}
+
+function readStr(metaKey, envVal, fallback = '') {
+  const stored = getMeta(metaKey);
+  if (stored !== undefined && stored !== null) return stored;
+  return envVal !== undefined ? String(envVal) : fallback;
+}
+
+function readNum(metaKey, envVal, fallback, min, max) {
+  const stored = getMeta(metaKey);
+  const raw = stored !== undefined ? Number(stored) : Number(envVal);
+  if (Number.isFinite(raw) && raw > 0) return Math.max(min, Math.min(max, Math.round(raw)));
+  return fallback;
+}
+
+function getConfig() {
+  return {
+    allowRegistration: readBool('cfg:allowRegistration', process.env.ALLOW_REGISTRATION, true),
+    enableRbac: readBool('cfg:enableRbac', process.env.ENABLE_RBAC, false),
+    enableHardening: readBool('cfg:enableHardening', process.env.ENABLE_HARDENING, false),
+    enablePasswordReset: readBool('cfg:enablePasswordReset', process.env.ENABLE_PASSWORD_RESET, false),
+    allowCustomWords: readBool('cfg:allowCustomWords', process.env.ALLOW_CUSTOM_WORDS, true),
+    rateLimitMax: readNum('cfg:rateLimitMax', process.env.RATE_LIMIT_MAX, 25, 5, 500),
+    oidcIssuer: readStr('cfg:oidcIssuer', process.env.OIDC_ISSUER, '').replace(/\/+$/, ''),
+    oidcClientId: readStr('cfg:oidcClientId', process.env.OIDC_CLIENT_ID, ''),
+    oidcClientSecret: readStr('cfg:oidcClientSecret', process.env.OIDC_CLIENT_SECRET, ''),
+    oidcProviderName: readStr('cfg:oidcProviderName', process.env.OIDC_PROVIDER_NAME, 'SSO') || 'SSO',
+    oidcRedirectUri: readStr('cfg:oidcRedirectUri', process.env.OIDC_REDIRECT_URI, ''),
+    oidcScopes: readStr('cfg:oidcScopes', process.env.OIDC_SCOPES, 'openid profile email') || 'openid profile email',
+    lexiconUrl: readStr('cfg:lexiconUrl', process.env.LEXICON_URL, ''),
+    resetWebhookUrl: readStr('cfg:resetWebhookUrl', process.env.RESET_WEBHOOK_URL, ''),
+  };
+}
+
+function getPublicConfig() {
+  const c = getConfig();
+  return {
+    allowRegistration: c.allowRegistration,
+    enableRbac: c.enableRbac,
+    enableHardening: c.enableHardening,
+    enablePasswordReset: c.enablePasswordReset,
+    allowCustomWords: c.allowCustomWords,
+    rateLimitMax: c.rateLimitMax,
+    oidcIssuer: c.oidcIssuer,
+    oidcClientId: c.oidcClientId,
+    hasOidcSecret: Boolean(c.oidcClientSecret),
+    oidcProviderName: c.oidcProviderName,
+    oidcRedirectUri: c.oidcRedirectUri,
+    oidcScopes: c.oidcScopes,
+    lexiconUrl: c.lexiconUrl,
+    resetWebhookUrl: c.resetWebhookUrl,
+  };
+}
+
+function saveConfig(patch = {}) {
+  const boolKeys = ['allowRegistration', 'enableRbac', 'enableHardening', 'enablePasswordReset', 'allowCustomWords'];
+  const strKeys = ['oidcIssuer', 'oidcClientId', 'oidcProviderName', 'oidcRedirectUri', 'oidcScopes', 'lexiconUrl', 'resetWebhookUrl'];
+
+  db.transaction(() => {
+    for (const k of boolKeys) {
+      if (typeof patch[k] === 'boolean') setMeta(`cfg:${k}`, patch[k] ? 'true' : 'false');
+    }
+    if (patch.rateLimitMax !== undefined) {
+      const n = Math.max(5, Math.min(500, Math.round(Number(patch.rateLimitMax) || 25)));
+      setMeta('cfg:rateLimitMax', String(n));
+    }
+    for (const k of strKeys) {
+      if (typeof patch[k] === 'string') setMeta(`cfg:${k}`, patch[k].trim().slice(0, 500));
+    }
+    if (typeof patch.oidcClientSecret === 'string' && patch.oidcClientSecret.trim()) {
+      setMeta('cfg:oidcClientSecret', patch.oidcClientSecret.trim().slice(0, 500));
+    } else if (patch.clearOidcSecret === true) {
+      setMeta('cfg:oidcClientSecret', '');
+    }
+  })();
+  return getPublicConfig();
+}
+
 function securityHeaders(req, res, next) {
-  if (!ENABLE_HARDENING) return next();
+  if (!getConfig().enableHardening) return next();
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'same-origin');
@@ -29,7 +116,7 @@ function securityHeaders(req, res, next) {
   next();
 }
 
-function createRateLimiter({ windowMs = RATE_LIMIT_WINDOW_MS, max = RATE_LIMIT_MAX } = {}) {
+function createRateLimiter({ windowMs = RATE_LIMIT_WINDOW_MS } = {}) {
   const hits = new Map(); // ip -> { count, resetAt }
   const cleanup = setInterval(() => {
     const now = Date.now();
@@ -40,7 +127,9 @@ function createRateLimiter({ windowMs = RATE_LIMIT_WINDOW_MS, max = RATE_LIMIT_M
   if (cleanup.unref) cleanup.unref();
 
   return (req, res, next) => {
-    if (!ENABLE_HARDENING) return next();
+    const cfg = getConfig();
+    if (!cfg.enableHardening) return next();
+    const max = cfg.rateLimitMax;
     const ip = req.ip || req.socket?.remoteAddress || 'unknown';
     const now = Date.now();
     let rec = hits.get(ip);
@@ -68,7 +157,7 @@ function effectiveRole(user) {
 
 function requireRole(...allowed) {
   return (req, res, next) => {
-    if (!ENABLE_RBAC) return next();
+    if (!getConfig().enableRbac) return next();
     const role = effectiveRole(req.user);
     if (!allowed.includes(role)) {
       return res.status(403).json({ error: `Requires role: ${allowed.join(' or ')}` });
@@ -77,13 +166,21 @@ function requireRole(...allowed) {
   };
 }
 
+function requireAdmin(req, res, next) {
+  if (effectiveRole(req.user) !== 'admin') {
+    return res.status(403).json({ error: 'Admin access required' });
+  }
+  next();
+}
+
 module.exports = {
-  ENABLE_HARDENING,
-  ENABLE_RBAC,
-  ENABLE_PASSWORD_RESET,
   ADMIN_USERS,
+  getConfig,
+  getPublicConfig,
+  saveConfig,
   securityHeaders,
   createRateLimiter,
   effectiveRole,
   requireRole,
+  requireAdmin,
 };
