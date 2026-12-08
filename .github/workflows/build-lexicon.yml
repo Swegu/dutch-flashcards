@@ -1,0 +1,33 @@
+name: Build Offline Dutch Lexicon Pack
+
+on:
+  schedule:
+    - cron: '0 4 1 * *' # Monthly on the 1st at 04:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-lexicon:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Build dutch-lexicon.json.gz
+        run: node scripts/build-lexicon.js dutch-lexicon.json.gz
+      - name: Publish lexicon-latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view lexicon-latest >/dev/null 2>&1; then
+            gh release upload lexicon-latest dutch-lexicon.json.gz --clobber
+          else
+            gh release create lexicon-latest dutch-lexicon.json.gz \
+              --title "Offline Dutch Lexicon Pack (Latest)" \
+              --notes "Prebuilt open-data Dutch lexicon (FrequencyWords + OpenTaal + Wiktionary + FreeDict). Set LEXICON_URL to this asset URL for instant offline startup."
+          fi

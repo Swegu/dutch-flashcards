@@ -185,6 +185,9 @@ async function boot() {
     return setTimeout(boot, 3000);
   }
   try {
+    authConfig = await api('auth/config');
+  } catch { /* default */ }
+  try {
     const me = await api('me');
     currentUser = me.username || '';
     await start();
@@ -1600,19 +1603,45 @@ function render() {
   }
 }
 
+let authConfig = { allowRegistration: true, oidcEnabled: false, oidcProviderName: 'SSO', passwordResetEnabled: false };
+
 function renderAuth() {
   stats = null;
   activeModal = null;
   updateChrome();
   renderModals();
-  const reg = mode === 'register';
+  if (mode === 'reset') {
+    view(`<form class="panel auth-card" id="auth-reset">
+      <h2>Reset Password</h2>
+      <p class="muted small">Enter your username to request a reset token (check server logs/webhook), or enter your token and new password below.</p>
+      <input name="username" placeholder="${t('username')}" autocomplete="username">
+      <button type="button" data-act="request-reset">Request Reset Token</button>
+      <input name="token" placeholder="Reset token (paste here)">
+      <input name="password" type="password" placeholder="New password (min. 8 characters)" autocomplete="new-password">
+      <p class="err">${esc(authErr)}</p>
+      <button type="submit" class="primary">Confirm New Password</button>
+      <a data-act="mode-login">Back to log in</a>
+    </form>`);
+    return;
+  }
+  const reg = mode === 'register' && authConfig.allowRegistration;
+  const oidcBtn = authConfig.oidcEnabled
+    ? `<a href="/api/auth/oidc/start" style="text-align:center;"><button type="button" style="width:100%;">🔐 Continue with ${esc(authConfig.oidcProviderName || 'SSO')}</button></a>`
+    : '';
+  const resetLink = authConfig.passwordResetEnabled && !reg
+    ? `<a data-act="mode-reset" class="small">Forgot password?</a>`
+    : '';
+  const toggleLink = authConfig.allowRegistration
+    ? `<a data-act="mode">${t(reg ? 'haveAccount' : 'noAccount')}</a>`
+    : '';
   view(`<form class="panel auth-card" id="auth">
     <h2>${t(reg ? 'register' : 'login')}</h2>
     <input name="username" placeholder="${t('username')}" autocomplete="username" required>
     <input name="password" type="password" placeholder="${t('password')}" autocomplete="${reg ? 'new-password' : 'current-password'}" required>
     <p class="err">${esc(authErr)}</p>
     <button type="submit" class="primary">${t(reg ? 'register' : 'login')}</button>
-    <a data-act="mode">${t(reg ? 'haveAccount' : 'noAccount')}</a>
+    ${oidcBtn}
+    <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">${toggleLink}${resetLink}</div>
   </form>`);
 }
 
@@ -1634,6 +1663,16 @@ document.addEventListener('submit', async e => {
       currentUser = authRes.username || '';
       authErr = '';
       await start();
+    } catch (err) { authErr = err.message; renderAuth(); }
+  } else if (e.target.id === 'auth-reset') {
+    e.preventDefault();
+    try {
+      const fd = Object.fromEntries(new FormData(e.target));
+      await api('auth/reset-confirm', { token: fd.token, password: fd.password });
+      mode = 'login';
+      authErr = '';
+      renderAuth();
+      showToast('Password updated! You can now log in.');
     } catch (err) { authErr = err.message; renderAuth(); }
   } else if (e.target.id === 'type-form') {
     e.preventDefault();
@@ -2027,6 +2066,22 @@ document.addEventListener('click', async e => {
     mode = mode === 'login' ? 'register' : 'login';
     authErr = '';
     renderAuth();
+  } else if (act === 'mode-reset') {
+    mode = 'reset';
+    authErr = '';
+    renderAuth();
+  } else if (act === 'mode-login') {
+    mode = 'login';
+    authErr = '';
+    renderAuth();
+  } else if (act === 'request-reset') {
+    const username = $('#auth-reset input[name="username"]')?.value?.trim() || '';
+    if (!username) { authErr = 'Enter your username first.'; renderAuth(); return; }
+    try {
+      const r = await api('auth/reset-request', { username });
+      authErr = '';
+      showToast(r.message || 'Reset token issued (check server logs).');
+    } catch (err) { authErr = err.message; renderAuth(); }
   } else if (act === 'retry') {
     await api('import/retry', {});
     boot();
