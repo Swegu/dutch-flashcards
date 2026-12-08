@@ -325,10 +325,10 @@ async function run() {
 
   if (typeof db.seedThemaWords === 'function') {
     db.seedThemaWords(db);
-    setMeta('themas_version', '1');
+    setMeta('themas_version', db.THEMAS_VERSION || '1');
   }
 
-  setMeta('levels_version', '1');
+  setMeta('levels_version', db.LEVELS_VERSION || '1');
   setMeta('import_version', IMPORT_VERSION);
   setMeta('import_state', 'done');
   setMeta('import_message', '');

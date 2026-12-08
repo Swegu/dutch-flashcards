@@ -94,6 +94,7 @@ let themaOrder = localStorage.themaOrder === 'alpha' ? 'alpha' : 'random';
 
 let activeModal = null; // null | 'filters' | 'search'
 let stats, queue = [], card = null, flipped = false, gain = 0, mode = 'login', authErr = '';
+let queueEpoch = 0, fillPromise = null;
 let reporting = false, showingReports = false, reportsList = [];
 let dailyWordsDay = '', dailyWordsList = [], dailyWordsFilter = 'all', dailyWordsLoaded = false;
 let inspectThemaSlug = '', inspectThemaData = null, themaSearch = '', themaArtFilter = 'all';
@@ -208,12 +209,20 @@ function updateChrome() {
   });
 }
 
+function resetQueue() {
+  queueEpoch++;
+  fillPromise = null;
+  queue = [];
+  card = null;
+}
+
 async function start() {
   stats = await api('stats');
   if (stats.dailyPlan?.targetLevel) {
     level = localStorage.level = stats.dailyPlan.targetLevel;
   }
-  queue = []; card = null; showingReports = false; reporting = false; activeModal = null; extraPractice = false;
+  resetQueue();
+  showingReports = false; reporting = false; activeModal = null; extraPractice = false;
   dailyWordsLoaded = false;
   resetCardInteraction();
   updateChrome();
@@ -224,6 +233,8 @@ async function start() {
 
 async function fill() {
   if (studyMode === 'daily' && !extraPractice && stats?.dailyPlan?.goalMet) return;
+  if (fillPromise) return fillPromise;
+  const epoch = queueEpoch;
   const exclude = [card, ...queue].filter(Boolean).map(c => c.id);
   const order = thema !== 'all' ? themaOrder : (shuffle ? 'random' : 'rank');
   const qs = new URLSearchParams({
@@ -238,13 +249,26 @@ async function fill() {
     order,
     shuffle: order === 'random' ? '1' : '0',
   });
-  queue.push(...await api(`cards?${qs}`));
+  fillPromise = api(`cards?${qs}`)
+    .then(cards => {
+      if (epoch !== queueEpoch) return;
+      const seen = new Set([card, ...queue].filter(Boolean).map(c => c.id));
+      for (const c of cards) {
+        if (!seen.has(c.id)) {
+          seen.add(c.id);
+          queue.push(c);
+        }
+      }
+    })
+    .finally(() => {
+      if (epoch === queueEpoch) fillPromise = null;
+    });
+  return fillPromise;
 }
 
 async function next() {
   if (studyMode === 'daily' && !extraPractice && stats?.dailyPlan?.goalMet) {
-    queue = [];
-    card = null;
+    resetQueue();
     flipped = false;
     reporting = false;
     resetCardInteraction();
@@ -485,8 +509,7 @@ async function saveDailySettings(newGoal, revGoal, targetLvl) {
     level = localStorage.level = stats.dailyPlan.targetLevel;
     activeModal = null;
     extraPractice = false;
-    queue = [];
-    card = null;
+    resetQueue();
     updateChrome();
     renderModals();
     showToast(t('planSavedToast'));
@@ -1409,20 +1432,26 @@ document.addEventListener('submit', async e => {
 document.addEventListener('change', async e => {
   if (e.target.classList.contains('filter-topic')) {
     topic = localStorage.topic = e.target.value;
-    queue = [];
-    card = null;
+    resetQueue();
     await next();
   } else if (e.target.classList.contains('filter-thema')) {
     thema = localStorage.thema = e.target.value;
+    if (thema !== 'all') {
+      topic = localStorage.topic = 'all';
+      if (level !== 'auto' && level !== 'all') {
+        level = localStorage.level = 'all';
+      }
+    }
     if (stats?.dailyPlan?.goalMet) extraPractice = true;
-    queue = [];
-    card = null;
+    resetQueue();
     await next();
   } else if (e.target.classList.contains('filter-level')) {
     level = localStorage.level = e.target.value;
+    if (level !== 'auto' && level !== 'all' && thema !== 'all') {
+      thema = localStorage.thema = 'all';
+    }
     if (stats?.dailyPlan?.goalMet) extraPractice = true;
-    queue = [];
-    card = null;
+    resetQueue();
     try {
       const res = await api('settings', { targetLevel: level });
       stats = res.stats;
@@ -1534,8 +1563,7 @@ document.addEventListener('click', async e => {
     await api('logout', {});
     mode = 'login';
     authErr = '';
-    queue = [];
-    card = null;
+    resetQueue();
     showingReports = false;
     lastUndo = null;
     lastReviewedCard = null;
@@ -1574,40 +1602,33 @@ document.addEventListener('click', async e => {
     dehetOnly = !dehetOnly;
     localStorage.dehetOnly = dehetOnly ? '1' : '0';
     if (stats?.dailyPlan?.goalMet) extraPractice = true;
-    queue = [];
-    card = null;
+    resetQueue();
     await next();
     if (activeModal === 'filters') renderModals();
   } else if (act === 'toggle-thema-order') {
     themaOrder = localStorage.themaOrder = themaOrder === 'alpha' ? 'random' : 'alpha';
-    queue = [];
-    card = null;
+    resetQueue();
     await next();
     if (activeModal === 'filters') renderModals();
   } else if (act === 'set-thema-order') {
     themaOrder = localStorage.themaOrder = el.dataset.order === 'alpha' ? 'alpha' : 'random';
-    queue = [];
-    card = null;
-    if (tab === 'settings') render();
-    else await next();
+    resetQueue();
+    await next();
   } else if (act === 'toggle-shuffle') {
     shuffle = !shuffle;
     localStorage.shuffle = shuffle ? '1' : '0';
-    queue = [];
-    card = null;
+    resetQueue();
     await next();
     if (activeModal === 'filters') renderModals();
   } else if (act === 'toggle-study-mode') {
     studyMode = studyMode === 'daily' ? 'free' : 'daily';
     localStorage.studyMode = studyMode;
     extraPractice = false;
-    queue = [];
-    card = null;
+    resetQueue();
     await next();
   } else if (act === 'extra-practice') {
     extraPractice = true;
-    queue = [];
-    card = null;
+    resetQueue();
     await next();
   } else if (act === 'inspect-today-words') {
     tab = localStorage.tab = 'progress';
@@ -1628,11 +1649,16 @@ document.addEventListener('click', async e => {
     render();
   } else if (act === 'study-thema') {
     thema = localStorage.thema = el.dataset.slug || 'all';
+    if (thema !== 'all') {
+      topic = localStorage.topic = 'all';
+      if (level !== 'auto' && level !== 'all') {
+        level = localStorage.level = 'all';
+      }
+    }
     tab = localStorage.tab = 'study';
     showingReports = false;
     if (stats?.dailyPlan?.goalMet) extraPractice = true;
-    queue = [];
-    card = null;
+    resetQueue();
     updateChrome();
     await next();
   } else if (act === 'open-thema-words') {
@@ -1658,10 +1684,10 @@ document.addEventListener('click', async e => {
     const picked = el.dataset.level;
     if (picked) {
       level = localStorage.level = picked;
+      if (thema !== 'all') thema = localStorage.thema = 'all';
       tab = localStorage.tab = 'study';
       if (stats?.dailyPlan?.goalMet) extraPractice = true;
-      queue = [];
-      card = null;
+      resetQueue();
       try {
         const res = await api('settings', { targetLevel: level });
         stats = res.stats;
@@ -1699,15 +1725,7 @@ document.addEventListener('click', async e => {
     renderAuth();
   } else if (act === 'retry') {
     await api('import/retry', {});
-    document.addEventListener('mousemove', e => {
-  const cardEl = e.target.closest('.card');
-  if (!cardEl) return;
-  const r = cardEl.getBoundingClientRect();
-  cardEl.style.setProperty('--mx', `${e.clientX - r.left}px`);
-  cardEl.style.setProperty('--my', `${e.clientY - r.top}px`);
-}, { passive: true });
-
-boot();
+    boot();
   }
 });
 

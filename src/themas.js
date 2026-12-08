@@ -702,7 +702,8 @@ const THEMA_ENTRIES = {
     ['mooi', 'beautiful, pretty'],
     ['mouw (de)', 'sleeve'],
     ['natuurlijk', 'of course; natural'],
-    ['nemen nog', 'to take more / still take'],
+    ['nemen', 'to take', 'verb'],
+    ['nog', 'still, yet; more'],
     ['ober (de)', 'waiter'],
     ['ogenblik (het)', 'moment'],
     ['oké', 'okay'],
@@ -2272,6 +2273,16 @@ function parseThemaEntry(raw, gloss, posHint) {
   };
 }
 
+const LEVEL_ORDER = ['A1', 'A2', 'B1', 'B2', 'C1', 'C2'];
+
+function pickEasierLevel(existingLvl, themaLvl) {
+  const ei = LEVEL_ORDER.indexOf(existingLvl);
+  const ti = LEVEL_ORDER.indexOf(themaLvl);
+  if (ei === -1) return themaLvl;
+  if (ti === -1) return existingLvl;
+  return ei <= ti ? existingLvl : themaLvl;
+}
+
 function seedThemaWords(db) {
   const getWord = db.prepare('SELECT id, article, glosses, pos, themas, level FROM words WHERE word = ?');
   const insWord = db.prepare(`
@@ -2283,7 +2294,8 @@ function seedThemaWords(db) {
     SET article = ?,
         pos = ?,
         glosses = ?,
-        themas = ?
+        themas = ?,
+        level = ?
     WHERE id = ?
   `);
 
@@ -2300,8 +2312,8 @@ function seedThemaWords(db) {
 
           let existingGlosses = [];
           try { existingGlosses = existing.glosses ? JSON.parse(existing.glosses) : []; } catch { existingGlosses = []; }
-          const nextGlosses = [...existingGlosses];
-          for (const g of parsed.glosses) {
+          const nextGlosses = [...parsed.glosses.filter(Boolean)];
+          for (const g of existingGlosses) {
             if (g && !nextGlosses.includes(g)) nextGlosses.push(g);
           }
 
@@ -2310,12 +2322,14 @@ function seedThemaWords(db) {
           const nextArticle = (nextPos && nextPos !== 'noun')
             ? null
             : (parsed.article || existing.article || null);
+          const nextLevel = pickEasierLevel(existing.level, tInfo.level);
 
           updWord.run(
             nextArticle,
             nextPos,
             JSON.stringify(nextGlosses),
             JSON.stringify(themas),
+            nextLevel,
             existing.id
           );
         } else {
