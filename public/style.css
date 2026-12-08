@@ -489,3 +489,29 @@ kbd { font:600 .72rem ui-monospace,monospace; background:var(--surface); border:
 .setting-info strong { font-size:.92rem; }
 .setting-info span { font-size:.8rem; color:var(--muted); }
 .setting-ctrl { flex-shrink:0; }
+
+/* 4-Track Study Switcher & Source Badges */
+.track-grid { display:grid; grid-template-columns:repeat(2, 1fr); gap:6px; }
+.track-btn {
+  font-size:.84rem; font-weight:600; padding:.45em .6em; min-height:38px;
+  background:var(--surface); border:1px solid var(--line); color:var(--muted);
+  text-align:center; white-space:nowrap;
+}
+.track-btn:hover { color:var(--fg); border-color:rgba(255,106,0,.45); }
+.track-btn.active {
+  background:var(--accent-soft); border-color:var(--accent); color:var(--accent); font-weight:700;
+}
+.band-grid { display:grid; grid-template-columns:repeat(2, 1fr); gap:6px; }
+.band-grid button {
+  font-size:.82rem; font-weight:600; padding:.4em .5em; min-height:36px;
+  background:var(--surface); border:1px solid var(--line); color:var(--muted);
+}
+.band-grid button.active {
+  background:var(--accent); border-color:var(--accent); color:#fff;
+}
+.compact-seg button { font-size:.78rem; padding:.32em .45em; min-height:32px; }
+.wrap-head { flex-wrap:wrap; }
+.source-pill { font-weight:700; }
+.source-book { background:var(--de-bg); color:var(--de); border-color:var(--de); }
+.source-level { background:var(--het-bg); color:var(--het); border-color:var(--het); }
+.source-random { background:var(--both-bg); color:var(--both); border-color:var(--both); }

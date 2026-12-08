@@ -45,11 +45,11 @@ Changing `WORD_LIMIT` refreshes the word list on the next start; accounts and pr
 
 - **Second-Source Cross-Check**: Definitions are cross-checked against FreeDict (`nld-eng`). Cards where the two sources disagree display a warning banner on the answer side.
 
-- **Topic Packs & Smart Shuffle**: Filter cards by everyday topics (*Food & Drink*, *Travel & Transport*, *Home & Daily*, *Work & Money*, *Body & Health*) and toggle Windowed Shuffle (randomizes within the next usefulness tier while keeping due cards prioritized).
-
-- **De Opmaat Thema’s (1–9)**:
-  - Includes all 9 coursebook Thema word lists (*Kennismaken en afspreken* through *Opleiding en werk*) with authoritative `de` / `het` / `het, de` articles and English meanings, ready immediately on startup and enriched with Wiktionary IPA/examples in the background.
-  - Filter by any Thema from the Study dropdown or browse full searchable Thema word lists in the **📚 Thema’s & Levels** tab.
+- **4 Study Tracks (No Conflicting Filters)**:
+  - **🔀 Smart Mix (Book + Levels)**: Combines your active *De Opmaat* Thema with general CEFR-level Dutch vocabulary in a single daily session, with configurable blend ratios (`70/30`, `50/50`, `30/70`) and clear `📖 Book` / `🎓 General` badges on every card.
+  - **📖 Book Track (*De Opmaat* Thema’s 1–9)**: Includes all 9 coursebook Thema word lists (*Kennismaken en afspreken* through *Opleiding en werk*) with authoritative `de` / `het` / `het, de` articles, textbook-first English glosses, and **Auto Thema (`Thema 1 → 9`)** progression (advances automatically at 80% started while keeping earlier Thema SRS reviews active).
+  - **🎓 Language Levels (`A1`–`C2`)**: Study the full Dutch dictionary by CEFR level (`Auto A1 → C2` or pinned `A1`–`C2`), with optional everyday Topic packs (*Food & Drink*, *Travel & Transport*, *Home & Daily*, *Work & Money*, *Body & Health*) and 3 ordering modes (**Smart Shuffle**, **True Random**, or **Frequency Rank**).
+  - **🎲 Random Discovery**: Truly random Dutch words (`ORDER BY RANDOM()`) across selectable difficulty bands (`All levels`, `A1–A2`, `B1–B2`, `C1–C2`) for serendipitous discovery outside the textbook.
 
 - **Typing Mode & `de / het` Emphasis**:
   - Switch between **🃏 Flashcards** (with quick **`de` (`D`) / `het` (`H`)** article guess buttons before flipping) and **⌨️ Type Word** (English prompt with **`de` / `het`** pills, forgiving matcher for parenthetical/slash/accent variants, **`💡 Hint`**, and partial-credit feedback when spelling is right but the article is wrong).

@@ -1,15 +1,24 @@
 // De Opmaat (NT2) Thema 1–9 word lists with authoritative de/het articles and English translations.
 
 const THEMA_LIST = [
-  { slug: 'thema1', num: 1, title: 'Thema 1 · Kennismaken en afspreken', subtitle: 'Getting acquainted & making appointments', icon: '👋', level: 'A1' },
-  { slug: 'thema2', num: 2, title: 'Thema 2 · Feesten', subtitle: 'Celebrations, family & holidays', icon: '🎉', level: 'A1' },
-  { slug: 'thema3', num: 3, title: 'Thema 3 · Boodschappen doen en winkelen', subtitle: 'Groceries, food, clothes & shopping', icon: '🛒', level: 'A1' },
-  { slug: 'thema4', num: 4, title: 'Thema 4 · Vervoer', subtitle: 'Transport, directions & travel', icon: '🚆', level: 'A1' },
-  { slug: 'thema5', num: 5, title: 'Thema 5 · Vrije tijd, uitgaan en hobby’s', subtitle: 'Free time, going out, sports & hobbies', icon: '🎭', level: 'A2' },
-  { slug: 'thema6', num: 6, title: 'Thema 6 · Wonen', subtitle: 'Housing, rooms, furniture & neighborhood', icon: '🏠', level: 'A2' },
-  { slug: 'thema7', num: 7, title: 'Thema 7 · Gezondheid(s)zorg', subtitle: 'Body, health, doctor & pharmacy', icon: '🩺', level: 'A2' },
-  { slug: 'thema8', num: 8, title: 'Thema 8 · Uiterlijk en karakter', subtitle: 'Appearance, character & emotions', icon: '🪞', level: 'A2' },
-  { slug: 'thema9', num: 9, title: 'Thema 9 · Opleiding en werk', subtitle: 'Education, professions & work', icon: '💼', level: 'A2' },
+  { slug: 'thema1', book: 'de-opmaat', num: 1, title: 'Thema 1 · Kennismaken en afspreken', subtitle: 'Getting acquainted & making appointments', icon: '👋', level: 'A1' },
+  { slug: 'thema2', book: 'de-opmaat', num: 2, title: 'Thema 2 · Feesten', subtitle: 'Celebrations, family & holidays', icon: '🎉', level: 'A1' },
+  { slug: 'thema3', book: 'de-opmaat', num: 3, title: 'Thema 3 · Boodschappen doen en winkelen', subtitle: 'Groceries, food, clothes & shopping', icon: '🛒', level: 'A1' },
+  { slug: 'thema4', book: 'de-opmaat', num: 4, title: 'Thema 4 · Vervoer', subtitle: 'Transport, directions & travel', icon: '🚆', level: 'A1' },
+  { slug: 'thema5', book: 'de-opmaat', num: 5, title: 'Thema 5 · Vrije tijd, uitgaan en hobby’s', subtitle: 'Free time, going out, sports & hobbies', icon: '🎭', level: 'A2' },
+  { slug: 'thema6', book: 'de-opmaat', num: 6, title: 'Thema 6 · Wonen', subtitle: 'Housing, rooms, furniture & neighborhood', icon: '🏠', level: 'A2' },
+  { slug: 'thema7', book: 'de-opmaat', num: 7, title: 'Thema 7 · Gezondheid(s)zorg', subtitle: 'Body, health, doctor & pharmacy', icon: '🩺', level: 'A2' },
+  { slug: 'thema8', book: 'de-opmaat', num: 8, title: 'Thema 8 · Uiterlijk en karakter', subtitle: 'Appearance, character & emotions', icon: '🪞', level: 'A2' },
+  { slug: 'thema9', book: 'de-opmaat', num: 9, title: 'Thema 9 · Opleiding en werk', subtitle: 'Education, professions & work', icon: '💼', level: 'A2' },
+];
+
+const BOOKS = [
+  {
+    slug: 'de-opmaat',
+    title: 'De Opmaat (NT2)',
+    levels: 'A1–A2',
+    themaSlugs: THEMA_LIST.filter(t => t.book === 'de-opmaat').map(t => t.slug),
+  },
 ];
 
 const THEMA_ENTRIES = {
@@ -2348,6 +2357,7 @@ function seedThemaWords(db) {
 }
 
 module.exports = {
+  BOOKS,
   THEMA_LIST,
   THEMA_ENTRIES,
   parseThemaEntry,
