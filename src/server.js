@@ -238,6 +238,145 @@ app.post('/api/admin/import', auth, requireAdmin, (req, res) => {
   res.json({ ok: true, overview: getAdminOverview() });
 });
 
+app.post('/api/admin/transfer-progress', auth, requireAdmin, (req, res) => {
+  const fromId = Number(req.body?.fromUserId);
+  const toId = Number(req.body?.toUserId);
+  const mode = req.body?.mode === 'merge' ? 'merge' : 'replace';
+  const clearSource = Boolean(req.body?.clearSource);
+
+  if (!Number.isInteger(fromId) || !Number.isInteger(toId) || fromId === toId) {
+    return res.status(400).json({ error: 'Select two different users.' });
+  }
+  const src = db.prepare('SELECT * FROM users WHERE id=?').get(fromId);
+  const dst = db.prepare('SELECT * FROM users WHERE id=?').get(toId);
+  if (!src || !dst) return res.status(404).json({ error: 'User not found.' });
+
+  db.transaction(() => {
+    if (mode === 'replace') {
+      db.prepare('DELETE FROM progress WHERE user_id=?').run(dst.id);
+      db.prepare('DELETE FROM daily WHERE user_id=?').run(dst.id);
+      db.prepare('DELETE FROM daily_words WHERE user_id=?').run(dst.id);
+      db.prepare('DELETE FROM user_skips WHERE user_id=?').run(dst.id);
+      db.prepare('DELETE FROM undo_tokens WHERE user_id=?').run(dst.id);
+
+      db.prepare(`
+        INSERT INTO progress(user_id, word_id, box, due, correct, wrong, priority, last_rating, stability, difficulty, reps, lapses, last_review)
+        SELECT ?, word_id, box, due, correct, wrong, priority, last_rating, stability, difficulty, reps, lapses, last_review
+        FROM progress WHERE user_id=?
+      `).run(dst.id, src.id);
+
+      db.prepare(`
+        INSERT INTO daily(user_id, day, reviews, correct, new_words, goal_met)
+        SELECT ?, day, reviews, correct, new_words, goal_met
+        FROM daily WHERE user_id=?
+      `).run(dst.id, src.id);
+
+      db.prepare(`
+        INSERT INTO daily_words(user_id, day, word_id, is_new, last_rating, reviews, updated_at)
+        SELECT ?, day, word_id, is_new, last_rating, reviews, updated_at
+        FROM daily_words WHERE user_id=?
+      `).run(dst.id, src.id);
+
+      db.prepare(`
+        INSERT OR IGNORE INTO user_skips(user_id, word_id)
+        SELECT ?, word_id FROM user_skips WHERE user_id=?
+      `).run(dst.id, src.id);
+
+      db.prepare(`
+        UPDATE users SET
+          score=?, streak=?, best_streak=?, day_streak=?, best_day_streak=?, last_study_day=?,
+          dehet_correct=?, dehet_wrong=?, daily_new_goal=?, daily_review_goal=?, target_level=?,
+          study_track=?, active_thema=?, mix_book_pct=?, random_band=?, level_order=?
+        WHERE id=?
+      `).run(
+        src.score, src.streak, src.best_streak, src.day_streak, src.best_day_streak, src.last_study_day,
+        src.dehet_correct, src.dehet_wrong, src.daily_new_goal, src.daily_review_goal, src.target_level,
+        src.study_track, src.active_thema, src.mix_book_pct, src.random_band, src.level_order,
+        dst.id
+      );
+    } else {
+      // Merge mode: combine learned words, daily stats, skips, and keep best scores/streaks
+      db.prepare(`
+        INSERT INTO progress(user_id, word_id, box, due, correct, wrong, priority, last_rating, stability, difficulty, reps, lapses, last_review)
+        SELECT ?, word_id, box, due, correct, wrong, priority, last_rating, stability, difficulty, reps, lapses, last_review
+        FROM progress WHERE user_id=?
+        ON CONFLICT(user_id, word_id) DO UPDATE SET
+          box = MAX(progress.box, excluded.box),
+          due = MAX(progress.due, excluded.due),
+          correct = progress.correct + excluded.correct,
+          wrong = progress.wrong + excluded.wrong,
+          stability = MAX(progress.stability, excluded.stability),
+          difficulty = (progress.difficulty + excluded.difficulty) / 2.0,
+          reps = progress.reps + excluded.reps,
+          lapses = progress.lapses + excluded.lapses,
+          last_review = MAX(COALESCE(progress.last_review, 0), COALESCE(excluded.last_review, 0))
+      `).run(dst.id, src.id);
+
+      db.prepare(`
+        INSERT INTO daily(user_id, day, reviews, correct, new_words, goal_met)
+        SELECT ?, day, reviews, correct, new_words, goal_met
+        FROM daily WHERE user_id=?
+        ON CONFLICT(user_id, day) DO UPDATE SET
+          reviews = daily.reviews + excluded.reviews,
+          correct = daily.correct + excluded.correct,
+          new_words = daily.new_words + excluded.new_words,
+          goal_met = MAX(daily.goal_met, excluded.goal_met)
+      `).run(dst.id, src.id);
+
+      db.prepare(`
+        INSERT INTO daily_words(user_id, day, word_id, is_new, last_rating, reviews, updated_at)
+        SELECT ?, day, word_id, is_new, last_rating, reviews, updated_at
+        FROM daily_words WHERE user_id=?
+        ON CONFLICT(user_id, day, word_id) DO UPDATE SET
+          is_new = MAX(daily_words.is_new, excluded.is_new),
+          reviews = daily_words.reviews + excluded.reviews,
+          updated_at = MAX(daily_words.updated_at, excluded.updated_at)
+      `).run(dst.id, src.id);
+
+      db.prepare(`
+        INSERT OR IGNORE INTO user_skips(user_id, word_id)
+        SELECT ?, word_id FROM user_skips WHERE user_id=?
+      `).run(dst.id, src.id);
+
+      const latestDay = [dst.last_study_day, src.last_study_day].filter(Boolean).sort().pop() || null;
+      db.prepare(`
+        UPDATE users SET
+          score = score + ?,
+          streak = MAX(streak, ?),
+          best_streak = MAX(best_streak, ?),
+          day_streak = MAX(day_streak, ?),
+          best_day_streak = MAX(best_day_streak, ?),
+          last_study_day = ?,
+          dehet_correct = dehet_correct + ?,
+          dehet_wrong = dehet_wrong + ?
+        WHERE id=?
+      `).run(
+        src.score, src.streak, src.best_streak, src.day_streak, src.best_day_streak, latestDay,
+        src.dehet_correct, src.dehet_wrong, dst.id
+      );
+    }
+
+    if (clearSource) {
+      db.prepare('DELETE FROM progress WHERE user_id=?').run(src.id);
+      db.prepare('DELETE FROM daily WHERE user_id=?').run(src.id);
+      db.prepare('DELETE FROM daily_words WHERE user_id=?').run(src.id);
+      db.prepare('DELETE FROM user_skips WHERE user_id=?').run(src.id);
+      db.prepare('DELETE FROM undo_tokens WHERE user_id=?').run(src.id);
+      db.prepare(`
+        UPDATE users SET score=0, streak=0, best_streak=0, day_streak=0, best_day_streak=0,
+                         last_study_day=NULL, dehet_correct=0, dehet_wrong=0
+        WHERE id=?
+      `).run(src.id);
+    }
+  })();
+
+  res.json({
+    ok: true,
+    overview: getAdminOverview(),
+    stats: getStats(req.user.id),
+  });
+});
+
 // ---------- import status ----------
 app.get('/api/status', (req, res) => res.json(importStatus()));
 app.post('/api/import/retry', (req, res, next) => {

@@ -1606,6 +1606,44 @@ function adminPanelHtml() {
         }).join('')}
       </div>
     </section>
+
+    ${users.length >= 2 ? `
+    <section class="panel settings-card" style="margin-top:14px;">
+      <div class="panel-head wrap-head" style="margin:0;">
+        <h2>🔁 Transfer Progress Between Users</h2>
+        <span class="muted small">Copy, merge, or move words, streaks, score &amp; daily history</span>
+      </div>
+      <form id="admin-transfer-form" class="filter-stack">
+        <div class="plan-grid">
+          <label class="admin-field">
+            <span>From user (source)</span>
+            <select name="fromUserId" required>
+              ${users.map(u => `<option value="${u.id}">${esc(u.username)} (${u.learned} words)</option>`).join('')}
+            </select>
+          </label>
+          <label class="admin-field">
+            <span>To user (destination)</span>
+            <select name="toUserId" required>
+              ${users.map((u, idx) => `<option value="${u.id}"${idx === 1 ? ' selected' : ''}>${esc(u.username)} (${u.learned} words)</option>`).join('')}
+            </select>
+          </label>
+          <label class="admin-field">
+            <span>Transfer mode</span>
+            <select name="mode">
+              <option value="replace">Copy &amp; Overwrite destination</option>
+              <option value="merge">Merge (keep best of both)</option>
+            </select>
+          </label>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:.86rem;cursor:pointer;">
+          <input type="checkbox" name="clearSource" value="1" style="width:auto;min-height:0;">
+          <span>Reset source user’s progress after transfer (move instead of copy)</span>
+        </label>
+        <div class="row-actions">
+          <button type="submit" class="primary">🔁 Transfer Progress</button>
+        </div>
+      </form>
+    </section>` : ''}
   </section>`;
 }
 
@@ -1817,6 +1855,34 @@ document.addEventListener('submit', async e => {
       authConfig = await api('auth/config').catch(() => authConfig);
       render();
       showToast('Instance configuration saved.');
+    } catch (err) { showToast(err.message); }
+  } else if (e.target.id === 'admin-transfer-form') {
+    e.preventDefault();
+    const fd = Object.fromEntries(new FormData(e.target));
+    const fromUserId = Number(fd.fromUserId);
+    const toUserId = Number(fd.toUserId);
+    if (fromUserId === toUserId) {
+      showToast('Pick two different users.');
+      return;
+    }
+    const fromName = adminOverview?.users?.find(u => u.id === fromUserId)?.username || 'source';
+    const toName = adminOverview?.users?.find(u => u.id === toUserId)?.username || 'target';
+    const modeLabel = fd.mode === 'merge' ? 'merge' : 'copy & overwrite';
+    const moveNote = fd.clearSource ? ' and RESET the source user' : '';
+    if (!confirm(`Are you sure you want to ${modeLabel} progress from "${fromName}" → "${toName}"${moveNote}?`)) return;
+    try {
+      const res = await api('admin/transfer-progress', {
+        fromUserId,
+        toUserId,
+        mode: fd.mode || 'replace',
+        clearSource: Boolean(fd.clearSource),
+      });
+      adminOverview = res.overview;
+      stats = res.stats;
+      resetQueue();
+      updateChrome();
+      render();
+      showToast(`Progress transferred from ${fromName} → ${toName}!`);
     } catch (err) { showToast(err.message); }
   } else if (e.target.id === 'type-form') {
     e.preventDefault();
