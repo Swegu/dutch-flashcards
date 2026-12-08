@@ -1,5 +1,5 @@
 # Multi-arch (linux/amd64 + linux/arm64). better-sqlite3 ships prebuilt binaries for both;
-# if none matches, build tools are installed and it is compiled instead.
+# if none matches, build tools are installed and it is compiled from source instead.
 FROM node:22-slim AS deps
 WORKDIR /app
 COPY package*.json ./
@@ -7,15 +7,28 @@ RUN npm ci --omit=dev || (apt-get update && apt-get install -y --no-install-reco
     && rm -rf /var/lib/apt/lists/* && npm ci --omit=dev)
 
 FROM node:22-slim
+LABEL org.opencontainers.image.title="Woordjes – Dutch Flashcards" \
+      org.opencontainers.image.description="Self-hosted Dutch flashcards with 4 study tracks (Smart Mix, De Opmaat Book, CEFR A1-C2 Levels, Random Discovery), spaced repetition, and de/het practice." \
+      org.opencontainers.image.source="https://github.com/Swegu/dutch-flashcards" \
+      org.opencontainers.image.licenses="GPL-3.0"
+
 WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
 COPY public ./public
-RUN mkdir /data && chown node:node /data
-ENV NODE_ENV=production DATA_DIR=/data PORT=3000
+
+RUN mkdir -p /data && chown node:node /data
+
+ENV NODE_ENV=production \
+    DATA_DIR=/data \
+    PORT=3000
+
 USER node
 VOLUME /data
 EXPOSE 3000
-HEALTHCHECK --interval=30s --timeout=5s CMD node -e "fetch('http://localhost:'+process.env.PORT+'/api/status').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/status').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+
 CMD ["node", "src/server.js"]

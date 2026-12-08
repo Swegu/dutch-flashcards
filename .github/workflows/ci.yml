@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Syntax check
+        run: node --check src/db.js src/themas.js src/import.js src/server.js public/app.js public/sw.js
+      - name: Audit Thema word lists
+        run: |
+          node -e "
+          const { THEMA_LIST, THEMA_ENTRIES, parseThemaEntry } = require('./src/themas');
+          const issues = [];
+          for (const th of THEMA_LIST) {
+            const seen = new Set();
+            for (const [raw, gloss, pos] of THEMA_ENTRIES[th.slug]) {
+              const p = parseThemaEntry(raw, gloss, pos);
+              if (!p.word) issues.push({ thema: th.slug, raw, issue: 'empty word' });
+              if (/\((?:de|het)/i.test(p.word)) issues.push({ thema: th.slug, raw, issue: 'unparsed article' });
+              if (seen.has(p.word)) issues.push({ thema: th.slug, raw, issue: 'duplicate in thema' });
+              seen.add(p.word);
+            }
+          }
+          if (issues.length) {
+            console.error(issues);
+            process.exit(1);
+          }
+          console.log('All Thema word lists verified cleanly.');
+          "
+      - name: Install dependencies
+        run: npm ci
+      - name: Smoke test server module
+        run: |
+          DATA_DIR=/tmp/woordjes-ci-test node -e "
+          const db = require('./src/db');
+          const count = db.prepare('SELECT COUNT(*) n FROM words').get().n;
+          if (count < 1000) throw new Error('Expected seeded Thema words, got ' + count);
+          console.log('Seeded words:', count);
+          db.close();
+          "
