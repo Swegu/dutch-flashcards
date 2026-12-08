@@ -170,12 +170,13 @@ async function loadTatoebaExamples(log = () => {}) {
 
 async function tryLoadPrebuiltPack() {
   let rawBuf = null;
+  const liveLexiconUrl = getMeta('cfg:lexiconUrl') || LEXICON_URL;
   if (LEXICON_FILE && fs.existsSync(LEXICON_FILE)) {
     setMeta('import_message', `Loading offline lexicon pack (${path.basename(LEXICON_FILE)})…`);
     rawBuf = fs.readFileSync(LEXICON_FILE);
-  } else if (LEXICON_URL) {
+  } else if (liveLexiconUrl) {
     setMeta('import_message', 'Downloading prebuilt Dutch lexicon pack…');
-    const res = await fetchOk(LEXICON_URL);
+    const res = await fetchOk(liveLexiconUrl);
     rawBuf = Buffer.from(await res.arrayBuffer());
   }
   if (!rawBuf) return null;
@@ -450,8 +451,8 @@ async function run() {
   saveLexiconToDb(combined);
 }
 
-function startImport() {
-  if (db.prepare('SELECT 1 FROM words LIMIT 1').get() && getMeta('import_version') === IMPORT_VERSION) {
+function startImport(force = false) {
+  if (!force && db.prepare('SELECT 1 FROM words LIMIT 1').get() && getMeta('import_version') === IMPORT_VERSION) {
     return setMeta('import_state', 'done');
   }
   if (running) return;

@@ -1,41 +1,39 @@
 // Optional OpenID Connect (OAuth2 + PKCE) login handler (zero external dependencies).
-// Activates ONLY when OIDC_ISSUER and OIDC_CLIENT_ID are configured.
+// Reads live settings from getConfig() so OIDC can be enabled/updated directly from the Admin Panel.
 const crypto = require('crypto');
+const { getConfig } = require('./security');
 
-const OIDC_ISSUER = (process.env.OIDC_ISSUER || '').replace(/\/+$/, '');
-const OIDC_CLIENT_ID = process.env.OIDC_CLIENT_ID || '';
-const OIDC_CLIENT_SECRET = process.env.OIDC_CLIENT_SECRET || '';
-const OIDC_REDIRECT_URI = process.env.OIDC_REDIRECT_URI || '';
-const OIDC_PROVIDER_NAME = process.env.OIDC_PROVIDER_NAME || 'SSO';
-const OIDC_SCOPES = process.env.OIDC_SCOPES || 'openid profile email';
+const isOidcEnabled = () => {
+  const c = getConfig();
+  return Boolean(c.oidcIssuer && c.oidcClientId);
+};
 
-const isOidcEnabled = () => Boolean(OIDC_ISSUER && OIDC_CLIENT_ID);
-
-let discoveryCache = null;
+let discoveryCache = { issuer: '', doc: null };
 const pendingStates = new Map(); // state -> { verifier, expiresAt }
 
 const b64url = buf => buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
-async function discover() {
-  if (discoveryCache) return discoveryCache;
-  const r = await fetch(`${OIDC_ISSUER}/.well-known/openid-configuration`);
+async function discover(issuer) {
+  if (discoveryCache.issuer === issuer && discoveryCache.doc) return discoveryCache.doc;
+  const r = await fetch(`${issuer}/.well-known/openid-configuration`);
   if (!r.ok) throw new Error(`OIDC discovery failed (HTTP ${r.status})`);
-  discoveryCache = await r.json();
-  return discoveryCache;
+  const doc = await r.json();
+  discoveryCache = { issuer, doc };
+  return doc;
 }
 
-function redirectUriFor(req) {
-  if (OIDC_REDIRECT_URI) return OIDC_REDIRECT_URI;
+function redirectUriFor(req, cfg) {
+  if (cfg.oidcRedirectUri) return cfg.oidcRedirectUri;
   const proto = req.secure ? 'https' : 'http';
   return `${proto}://${req.get('host')}/api/auth/oidc/callback`;
 }
 
 function registerOidcRoutes(app, db, loginFn) {
-  if (!isOidcEnabled()) return;
-
   app.get('/api/auth/oidc/start', async (req, res) => {
+    const c = getConfig();
+    if (!c.oidcIssuer || !c.oidcClientId) return res.status(404).send('SSO is not configured.');
     try {
-      const cfg = await discover();
+      const doc = await discover(c.oidcIssuer);
       const state = b64url(crypto.randomBytes(24));
       const verifier = b64url(crypto.randomBytes(32));
       const challenge = b64url(crypto.createHash('sha256').update(verifier).digest());
@@ -43,11 +41,11 @@ function registerOidcRoutes(app, db, loginFn) {
       for (const [k, v] of pendingStates) if (v.expiresAt <= now) pendingStates.delete(k);
       pendingStates.set(state, { verifier, expiresAt: now + 10 * 60 * 1000 });
 
-      const authUrl = new URL(cfg.authorization_endpoint);
-      authUrl.searchParams.set('client_id', OIDC_CLIENT_ID);
-      authUrl.searchParams.set('redirect_uri', redirectUriFor(req));
+      const authUrl = new URL(doc.authorization_endpoint);
+      authUrl.searchParams.set('client_id', c.oidcClientId);
+      authUrl.searchParams.set('redirect_uri', redirectUriFor(req, c));
       authUrl.searchParams.set('response_type', 'code');
-      authUrl.searchParams.set('scope', OIDC_SCOPES);
+      authUrl.searchParams.set('scope', c.oidcScopes || 'openid profile email');
       authUrl.searchParams.set('state', state);
       authUrl.searchParams.set('code_challenge', challenge);
       authUrl.searchParams.set('code_challenge_method', 'S256');
@@ -59,6 +57,8 @@ function registerOidcRoutes(app, db, loginFn) {
   });
 
   app.get('/api/auth/oidc/callback', async (req, res) => {
+    const c = getConfig();
+    if (!c.oidcIssuer || !c.oidcClientId) return res.status(404).send('SSO is not configured.');
     try {
       const code = String(req.query.code || '');
       const state = String(req.query.state || '');
@@ -68,17 +68,17 @@ function registerOidcRoutes(app, db, loginFn) {
         return res.status(400).send('Invalid or expired SSO state.');
       }
 
-      const cfg = await discover();
+      const doc = await discover(c.oidcIssuer);
       const body = new URLSearchParams({
         grant_type: 'authorization_code',
         code,
-        redirect_uri: redirectUriFor(req),
-        client_id: OIDC_CLIENT_ID,
+        redirect_uri: redirectUriFor(req, c),
+        client_id: c.oidcClientId,
         code_verifier: pending.verifier,
       });
-      if (OIDC_CLIENT_SECRET) body.set('client_secret', OIDC_CLIENT_SECRET);
+      if (c.oidcClientSecret) body.set('client_secret', c.oidcClientSecret);
 
-      const tokRes = await fetch(cfg.token_endpoint, {
+      const tokRes = await fetch(doc.token_endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
         body: body.toString(),
@@ -87,8 +87,8 @@ function registerOidcRoutes(app, db, loginFn) {
       const tokens = await tokRes.json();
 
       let profile = {};
-      if (cfg.userinfo_endpoint && tokens.access_token) {
-        const uiRes = await fetch(cfg.userinfo_endpoint, {
+      if (doc.userinfo_endpoint && tokens.access_token) {
+        const uiRes = await fetch(doc.userinfo_endpoint, {
           headers: { Authorization: `Bearer ${tokens.access_token}` },
         });
         if (uiRes.ok) profile = await uiRes.json();
@@ -99,11 +99,11 @@ function registerOidcRoutes(app, db, loginFn) {
 
       const sub = String(profile.sub || '').trim();
       if (!sub) return res.status(400).send('OIDC provider did not return a subject identifier.');
-      const oidcKey = `${OIDC_ISSUER}|${sub}`;
+      const oidcKey = `${c.oidcIssuer}|${sub}`;
 
       let user = db.prepare('SELECT * FROM users WHERE oidc_sub = ?').get(oidcKey);
       if (!user) {
-        if (process.env.ALLOW_REGISTRATION === 'false') {
+        if (!c.allowRegistration) {
           return res.status(403).send('Registration is disabled on this instance.');
         }
         const rawName = String(profile.preferred_username || profile.nickname || profile.email?.split('@')[0] || 'learner')
@@ -135,6 +135,5 @@ function registerOidcRoutes(app, db, loginFn) {
 
 module.exports = {
   isOidcEnabled,
-  OIDC_PROVIDER_NAME,
   registerOidcRoutes,
 };

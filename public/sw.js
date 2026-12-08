@@ -1,4 +1,4 @@
-const CACHE = 'woordjes-shell-v9';
+const CACHE = 'woordjes-shell-v10';
 const ASSETS = ['/', '/index.html', '/style.css', '/lab.js', '/app.js', '/icon.svg', '/manifest.json'];
 
 self.addEventListener('install', e => {

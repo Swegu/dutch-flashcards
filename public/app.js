@@ -99,6 +99,8 @@ let showDehetQuiz = localStorage.showDehetQuiz !== '0';
 let showDetails = localStorage.showDetails !== '0';
 let showHints = localStorage.showHints !== '0';
 let currentUser = '';
+let currentRole = 'learner';
+let adminOverview = null, adminLoaded = false, adminTokenBanner = '';
 let tab = localStorage.tab || 'study';
 let studyTrack = ['book', 'levels', 'mix', 'random'].includes(localStorage.studyTrack) ? localStorage.studyTrack : 'mix';
 let topic = localStorage.topic || 'all';
@@ -190,6 +192,7 @@ async function boot() {
   try {
     const me = await api('me');
     currentUser = me.username || '';
+    currentRole = me.role || 'learner';
     await start();
   } catch (e) { e.status === 401 ? renderAuth() : view(`<p class="err">${esc(e.message)}</p>`); }
 }
@@ -260,17 +263,30 @@ async function persistStudyConfig(patch) {
   } catch { /* ignore */ }
 }
 
+async function loadAdminOverview() {
+  if (currentRole !== 'admin') return;
+  try {
+    adminOverview = await api('admin/overview');
+    adminLoaded = true;
+  } catch {
+    adminOverview = null;
+  }
+}
+
 async function start() {
   stats = await api('stats');
   syncStudyConfig(stats.studyConfig);
   resetQueue();
   showingReports = false; reporting = false; activeModal = null; extraPractice = false;
   dailyWordsLoaded = false;
+  adminLoaded = false;
+  adminTokenBanner = '';
   resetCardInteraction();
   updateChrome();
   renderModals();
   if (tab === 'progress') await loadDailyWords('');
   if (tab === 'lab' && window.WoordjesLab) await window.WoordjesLab.ensureLoaded(api);
+  if (tab === 'settings' && currentRole === 'admin') await loadAdminOverview();
   await next();
 }
 
@@ -1461,7 +1477,7 @@ function settingsTabHtml() {
       <div class="setting-row">
         <div class="setting-info">
           <strong>Signed in as</strong>
-          <span>${esc(currentUser || 'Learner')}</span>
+          <span>${esc(currentUser || 'Learner')} · <span class="pill">${esc(currentRole)}</span></span>
         </div>
         <button type="button" class="setting-ctrl danger" data-act="logout">${t('logout')}</button>
       </div>
@@ -1480,7 +1496,117 @@ function settingsTabHtml() {
         <button type="button" class="setting-ctrl" data-act="reset-prefs">↺ Reset</button>
       </div>
     </section>
-  </div>`;
+  </div>
+  ${currentRole === 'admin' ? adminPanelHtml() : ''}`;
+}
+
+function adminPanelHtml() {
+  if (!adminLoaded || !adminOverview) {
+    return `<section class="panel admin-panel" style="margin-top:14px;">
+      <div class="panel-head"><h2>🛡️ Admin Panel</h2><span class="muted small">Loading…</span></div>
+    </section>`;
+  }
+  const c = adminOverview.config;
+  const users = adminOverview.users || [];
+  const imp = adminOverview.importStatus || {};
+
+  const toggleRow = (key, title, desc, onText = 'On', offText = 'Off') => `
+    <div class="setting-row">
+      <div class="setting-info">
+        <strong>${title}</strong>
+        <span>${desc}</span>
+      </div>
+      <button type="button" class="setting-ctrl ${c[key] ? 'active' : ''}" data-act="admin-toggle" data-key="${key}" data-val="${c[key] ? '0' : '1'}">
+        ${c[key] ? onText : offText}
+      </button>
+    </div>`;
+
+  return `<section class="admin-section" style="margin-top:16px;">
+    <div class="panel-head wrap-head" style="margin-bottom:10px;">
+      <h2>🛡️ Admin Panel</h2>
+      <span class="muted small">All changes take effect immediately and persist in SQLite</span>
+    </div>
+    ${adminTokenBanner ? `<div class="rule-callout" style="margin:0 0 12px;max-width:none;">${adminTokenBanner}</div>` : ''}
+
+    <div class="settings-grid">
+      <section class="panel settings-card">
+        <h2>⚙️ Instance Functions &amp; Security</h2>
+        ${toggleRow('allowRegistration', 'Public registration', 'Allow new people to create accounts on the login page', 'Open', 'Closed')}
+        ${toggleRow('enableRbac', 'Role-based permissions (RBAC)', 'Restrict global card skipping to admins & moderators', 'Enforced', 'Open')}
+        ${toggleRow('enableHardening', 'Security headers & rate limiting', 'CSP/HSTS headers + brute-force protection on auth routes', 'On', 'Off')}
+        ${toggleRow('enablePasswordReset', 'Password reset flow', 'Show "Forgot password?" on login using one-time tokens', 'On', 'Off')}
+        ${toggleRow('allowCustomWords', 'Learners can add custom words', 'When off, only admins & moderators can add custom words', 'Allowed', 'Staff only')}
+      </section>
+
+      <section class="panel settings-card">
+        <h2>🔐 SSO (OIDC) &amp; Offline Lexicon Pack</h2>
+        <form id="admin-config-form" class="filter-stack">
+          <label class="admin-field">
+            <span>Max auth attempts / 15 min (when hardening is On)</span>
+            <input name="rateLimitMax" type="number" min="5" max="500" value="${esc(c.rateLimitMax)}">
+          </label>
+          <label class="admin-field">
+            <span>Offline Lexicon Pack URL (<code>dutch-lexicon.json.gz</code>)</span>
+            <input name="lexiconUrl" value="${esc(c.lexiconUrl)}" placeholder="https://github.com/.../dutch-lexicon.json.gz">
+          </label>
+          <label class="admin-field">
+            <span>OIDC Issuer URL (e.g. Google, Authentik, Keycloak)</span>
+            <input name="oidcIssuer" value="${esc(c.oidcIssuer)}" placeholder="https://accounts.google.com">
+          </label>
+          <div class="add-word-row">
+            <label class="admin-field">
+              <span>SSO Button Name</span>
+              <input name="oidcProviderName" value="${esc(c.oidcProviderName)}" placeholder="SSO">
+            </label>
+            <label class="admin-field">
+              <span>OIDC Client ID</span>
+              <input name="oidcClientId" value="${esc(c.oidcClientId)}" placeholder="Client ID">
+            </label>
+          </div>
+          <label class="admin-field">
+            <span>OIDC Client Secret ${c.hasOidcSecret ? '(saved — leave blank to keep)' : '(optional)'}</span>
+            <input name="oidcClientSecret" type="password" placeholder="${c.hasOidcSecret ? '••••••••' : 'Client secret'}">
+          </label>
+          <label class="admin-field">
+            <span>Password Reset Webhook URL (optional: ntfy / Discord / email bridge)</span>
+            <input name="resetWebhookUrl" value="${esc(c.resetWebhookUrl)}" placeholder="https://...">
+          </label>
+          <div class="row-actions">
+            <button type="submit" class="primary">Save Instance Config</button>
+            <button type="button" data-act="admin-refresh-dict">🔄 Refresh Dictionary (${adminOverview.totalWords || 0})</button>
+          </div>
+          ${imp.enriching ? `<div class="muted small">⏳ ${esc(imp.message || 'Importing dictionary…')}</div>` : ''}
+        </form>
+      </section>
+    </div>
+
+    <section class="panel settings-card" style="margin-top:14px;">
+      <div class="panel-head wrap-head" style="margin:0;">
+        <h2>👥 Users &amp; Permissions (${users.length})</h2>
+        <span class="muted small">Admins manage settings &amp; users · Moderators resolve flagged cards</span>
+      </div>
+      <div class="admin-users-list">
+        ${users.map(u => {
+          const isMe = u.username.toLowerCase() === currentUser.toLowerCase();
+          return `<div class="admin-user-row">
+            <div class="admin-user-info">
+              <strong>${esc(u.username)} ${isMe ? '<span class="pill">You</span>' : ''}</strong>
+              <span class="muted small">${u.learned} words · 🔥 ${u.dayStreak || 0}d · ⭐ ${u.score}</span>
+            </div>
+            <div class="admin-user-actions">
+              <select class="admin-role-select" data-username="${esc(u.username)}" aria-label="Role for ${esc(u.username)}">
+                <option value="learner"${u.effectiveRole === 'learner' ? ' selected' : ''}>Learner</option>
+                <option value="moderator"${u.effectiveRole === 'moderator' ? ' selected' : ''}>Moderator</option>
+                <option value="admin"${u.effectiveRole === 'admin' ? ' selected' : ''}>Admin</option>
+              </select>
+              <button type="button" class="small-btn" data-act="admin-reset-user" data-id="${u.id}" data-username="${esc(u.username)}" title="Generate password reset token">🔑 Reset</button>
+              <button type="button" class="small-btn danger" data-act="admin-delete-user" data-id="${u.id}" data-username="${esc(u.username)}" ${isMe ? 'disabled' : ''} title="Delete user">🗑️</button>
+            </div>
+          </div>`;
+        }).join('')}
+      </div>
+    </section>
+  </section>`;
 }
 
 function searchResultsHtml(results) {
@@ -1661,6 +1787,7 @@ document.addEventListener('submit', async e => {
     try {
       const authRes = await api(mode, Object.fromEntries(new FormData(e.target)));
       currentUser = authRes.username || '';
+      currentRole = authRes.role || 'learner';
       authErr = '';
       await start();
     } catch (err) { authErr = err.message; renderAuth(); }
@@ -1674,6 +1801,23 @@ document.addEventListener('submit', async e => {
       renderAuth();
       showToast('Password updated! You can now log in.');
     } catch (err) { authErr = err.message; renderAuth(); }
+  } else if (e.target.id === 'admin-config-form') {
+    e.preventDefault();
+    try {
+      const fd = Object.fromEntries(new FormData(e.target));
+      adminOverview = await api('admin/config', {
+        rateLimitMax: Number(fd.rateLimitMax) || 25,
+        lexiconUrl: fd.lexiconUrl || '',
+        oidcIssuer: fd.oidcIssuer || '',
+        oidcProviderName: fd.oidcProviderName || 'SSO',
+        oidcClientId: fd.oidcClientId || '',
+        oidcClientSecret: fd.oidcClientSecret || '',
+        resetWebhookUrl: fd.resetWebhookUrl || '',
+      });
+      authConfig = await api('auth/config').catch(() => authConfig);
+      render();
+      showToast('Instance configuration saved.');
+    } catch (err) { showToast(err.message); }
   } else if (e.target.id === 'type-form') {
     e.preventDefault();
     submitTypedAnswer();
@@ -1721,6 +1865,19 @@ document.addEventListener('change', async e => {
     resetQueue();
     await persistStudyConfig({ targetLevel: level });
     await next();
+  } else if (e.target.classList.contains('admin-role-select')) {
+    const username = e.target.dataset.username;
+    const role = e.target.value;
+    try {
+      const res = await api('admin/role', { username, role });
+      adminOverview = res.overview;
+      render();
+      showToast(`Updated ${username} → ${role}`);
+    } catch (err) {
+      showToast(err.message);
+      await loadAdminOverview();
+      render();
+    }
   }
 });
 
@@ -1776,6 +1933,51 @@ document.addEventListener('click', async e => {
     setTimeout(() => $('#add-word-form input[name="word"]')?.focus(), 10);
     return;
   }
+  if (act === 'admin-toggle') {
+    const key = el.dataset.key;
+    const val = el.dataset.val === '1';
+    try {
+      adminOverview = await api('admin/config', { [key]: val });
+      authConfig = await api('auth/config').catch(() => authConfig);
+      render();
+      showToast('Setting updated.');
+    } catch (err) { showToast(err.message); }
+    return;
+  }
+  if (act === 'admin-reset-user') {
+    const userId = Number(el.dataset.id);
+    const uname = el.dataset.username;
+    try {
+      const res = await api('admin/user-reset', { userId });
+      adminTokenBanner = `🔑 Reset token for <b>${esc(uname)}</b> (valid 30 min): <code>${esc(res.token)}</code> — share this with the user to set a new password on the login screen.`;
+      render();
+      showToast(`Reset token generated for ${uname}.`);
+    } catch (err) { showToast(err.message); }
+    return;
+  }
+  if (act === 'admin-delete-user') {
+    const userId = Number(el.dataset.id);
+    const uname = el.dataset.username;
+    if (!confirm(`Delete account "${uname}" and all their progress?`)) return;
+    try {
+      const r = await fetch(`/api/admin/users/${userId}`, { method: 'DELETE' });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) throw new Error(j.error || t('err'));
+      adminOverview = j.overview;
+      render();
+      showToast(`Deleted "${uname}".`);
+    } catch (err) { showToast(err.message); }
+    return;
+  }
+  if (act === 'admin-refresh-dict') {
+    try {
+      const res = await api('admin/import', {});
+      adminOverview = res.overview;
+      render();
+      showToast('Dictionary refresh started in background.');
+    } catch (err) { showToast(err.message); }
+    return;
+  }
   if (act.startsWith('lab-') && window.WoordjesLab) {
     const handled = await window.WoordjesLab.handleAction(act, el, {
       api,
@@ -1797,6 +1999,9 @@ document.addEventListener('click', async e => {
     } else if (tab === 'lab' && window.WoordjesLab && !window.WoordjesLab.state.loaded) {
       render();
       await window.WoordjesLab.ensureLoaded(api);
+    } else if (tab === 'settings' && currentRole === 'admin' && !adminLoaded) {
+      render();
+      await loadAdminOverview();
     }
     render();
     if (tab === 'study' && (practiceMode === 'type' || practiceMode === 'listen') && card && !flipped) {
