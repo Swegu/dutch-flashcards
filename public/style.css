@@ -131,8 +131,8 @@ kbd { font:600 .72rem ui-monospace,monospace; background:var(--surface); border:
   display:none; position:fixed; bottom:0; left:0; right:0; z-index:35;
   background:var(--glass); backdrop-filter:blur(12px); -webkit-backdrop-filter:blur(12px);
   border-top:1px solid var(--line);
-  padding:4px 8px calc(6px + env(safe-area-inset-bottom));
-  grid-template-columns:repeat(4, 1fr); gap:4px;
+  padding:4px 6px calc(6px + env(safe-area-inset-bottom));
+  grid-template-columns:repeat(5, 1fr); gap:2px;
 }
 .bnav-item {
   display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px;
@@ -515,3 +515,103 @@ kbd { font:600 .72rem ui-monospace,monospace; background:var(--surface); border:
 .source-book { background:var(--de-bg); color:var(--de); border-color:var(--de); }
 .source-level { background:var(--het-bg); color:var(--het); border-color:var(--het); }
 .source-random { background:var(--both-bg); color:var(--both); border-color:var(--both); }
+
+/* FSRS 4-Button Rating Bar & V2 Card Enhancements */
+.rate-4 { grid-template-columns:repeat(4, 1fr); gap:8px; }
+@media (max-width: 480px) { .rate-4 { grid-template-columns:repeat(2, 1fr); } }
+.rate-4 button { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; padding:.55em .4em; min-height:54px; }
+.rate-4 .rate-lbl { font-size:.92rem; font-weight:700; }
+.rate-4 .rate-iv { font-size:.73rem; color:var(--muted); font-weight:600; }
+.rate-4 button[data-r="0"] { border-color:var(--bad); }
+.rate-4 button[data-r="1"] { border-color:var(--warn); }
+.rate-4 button[data-r="2"] { border-color:var(--accent); }
+.rate-4 button[data-r="3"] { border-color:var(--good); }
+.rate-4 button[data-r="0"].suggested-rate { background:var(--bad-bg); box-shadow:0 0 0 2px var(--bad); }
+.rate-4 button[data-r="1"].suggested-rate { background:var(--warn-bg); box-shadow:0 0 0 2px var(--warn); }
+.rate-4 button[data-r="2"].suggested-rate { background:var(--accent-soft); box-shadow:0 0 0 2px var(--accent); }
+.rate-4 button[data-r="3"].suggested-rate { background:var(--good-bg); box-shadow:0 0 0 2px var(--good); }
+.rate-warn { border-color:var(--warn); color:var(--warn); }
+
+.leech-pill { background:var(--bad-bg); color:var(--bad); border-color:var(--bad); font-weight:700; }
+.rule-callout {
+  margin:8px auto 2px; max-width:94%; text-align:left;
+  background:var(--de-bg); border:1px solid var(--de); color:var(--fg);
+  border-radius:11px; padding:8px 12px; font-size:.84rem;
+}
+.audio-btn { font-size:1rem; padding:2px 6px; min-height:30px; vertical-align:middle; opacity:.85; }
+.audio-btn:hover { opacity:1; transform:scale(1.1); }
+.add-word-row { display:grid; grid-template-columns:130px 1fr; gap:8px; }
+@media (max-width: 480px) { .add-word-row { grid-template-columns:1fr; } }
+
+/* 26-Week Study Activity Heatmap */
+.heatmap-wrap { display:grid; gap:8px; overflow-x:auto; padding-bottom:4px; }
+.heatmap-grid {
+  display:grid; grid-template-rows:repeat(7, 13px); grid-auto-flow:column;
+  grid-auto-columns:13px; gap:3px; width:max-content;
+}
+.hm-cell {
+  width:13px; height:13px; min-height:0; padding:0; border-radius:3px;
+  border:1px solid transparent; display:inline-block;
+}
+.hm-0 { background:var(--surface); border-color:var(--line); }
+.hm-1 { background:rgba(255,106,0,.28); }
+.hm-2 { background:rgba(255,106,0,.55); }
+.hm-3 { background:rgba(255,106,0,.85); }
+.hm-4 { background:var(--good); }
+.hm-sel { outline:2px solid var(--fg); outline-offset:1px; }
+.heatmap-legend { display:flex; align-items:center; gap:5px; }
+
+/* Dutch Lab */
+.lab-shell { display:grid; gap:14px; }
+.lab-card {
+  background:var(--surface); border:1px solid var(--line); border-radius:16px;
+  padding:20px; display:grid; gap:14px;
+}
+.lab-hero { text-align:center; display:grid; gap:4px; }
+.pronoun-chip {
+  background:var(--accent-soft); color:var(--accent); border:1px solid var(--accent);
+  border-radius:11px; padding:.5em .95em; font-weight:800; font-size:1.05rem; min-height:46px;
+  display:inline-flex; align-items:center;
+}
+.verb-table {
+  display:grid; grid-template-columns:repeat(3, 1fr); gap:8px; margin-top:4px;
+}
+@media (max-width: 640px) { .verb-table { grid-template-columns:1fr; } }
+.verb-table div {
+  background:var(--panel); border:1px solid var(--line); border-radius:10px;
+  padding:8px 10px; display:grid; gap:2px; font-size:.86rem;
+}
+.sentence-dropzone {
+  min-height:56px; padding:10px; border-radius:12px; border:2px dashed var(--line);
+  background:var(--panel); display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:center;
+}
+.sentence-pool { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; }
+.word-tile {
+  background:var(--panel); border:2px solid var(--line); border-radius:10px;
+  padding:.45em .85em; font-weight:700; min-height:40px;
+}
+.word-tile:hover:not(:disabled) { border-color:var(--accent); transform:translateY(-1px); }
+.word-tile.placed { background:var(--accent-soft); border-color:var(--accent); color:var(--accent); }
+.word-tile.used { opacity:.3; pointer-events:none; }
+
+.match-hud { display:flex; justify-content:center; gap:10px; flex-wrap:wrap; }
+.match-grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+.match-col { display:grid; gap:8px; }
+.match-tile {
+  min-height:50px; padding:.6em .8em; font-weight:600; font-size:.94rem;
+  background:var(--panel); border:2px solid var(--line); border-radius:12px; text-align:center;
+}
+.match-tile.selected { border-color:var(--accent); background:var(--accent-soft); color:var(--accent); }
+.match-tile.matched { border-color:var(--good); background:var(--good-bg); color:var(--good); opacity:.45; }
+.match-tile.wrong { border-color:var(--bad); background:var(--bad-bg); color:var(--bad); }
+
+.traps-grid { display:grid; grid-template-columns:repeat(2, 1fr); gap:12px; }
+@media (max-width: 680px) { .traps-grid { grid-template-columns:1fr; } }
+.trap-card {
+  background:var(--surface); border:1px solid var(--line); border-radius:14px;
+  padding:14px; display:grid; gap:6px; cursor:pointer;
+}
+.trap-card:hover { border-color:var(--accent); }
+.trap-card.open { border-color:var(--accent); background:var(--panel); }
+.trap-head { display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:1.02rem; }
+.trap-body { border-top:1px dashed var(--line); padding-top:8px; font-size:.9rem; }

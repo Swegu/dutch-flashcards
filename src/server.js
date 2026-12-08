@@ -2,7 +2,18 @@ const express = require('express');
 const crypto = require('crypto');
 const path = require('path');
 const db = require('./db');
+const fsrs = require('./fsrs');
+const { getDeHetRuleHint, VERBS, SENTENCES, CONFUSABLES } = require('./dutch');
 const { startImport, importStatus } = require('./import');
+const {
+  ENABLE_RBAC,
+  ENABLE_PASSWORD_RESET,
+  securityHeaders,
+  createRateLimiter,
+  effectiveRole,
+  requireRole,
+} = require('./security');
+const { isOidcEnabled, OIDC_PROVIDER_NAME, registerOidcRoutes } = require('./oauth');
 
 const BOX_DAYS = [0, 1, 3, 7, 14, 30, 60];
 const MASTERED_BOX = 5;
@@ -21,10 +32,12 @@ const ALLOWED_THEMAS = new Set(['auto', 'all', ...THEMA_LIST.map(t => t.slug)]);
 
 const app = express();
 app.set('trust proxy', 1);
+app.use(securityHeaders);
 app.use(express.json({ limit: '16kb' }));
 app.use(express.static(path.join(__dirname, '..', 'public')));
 
 // ---------- auth ----------
+const authLimiter = createRateLimiter();
 const hashPw = (pw, salt) => crypto.scryptSync(pw, salt, 64).toString('hex');
 const sidOf = req => /(?:^|;\s*)sid=([a-f0-9]+)/.exec(req.headers.cookie || '')?.[1];
 
@@ -42,28 +55,43 @@ function auth(req, res, next) {
   next();
 }
 
-app.post('/api/register', (req, res) => {
+app.get('/api/auth/config', (req, res) => {
+  res.json({
+    allowRegistration: process.env.ALLOW_REGISTRATION !== 'false',
+    oidcEnabled: isOidcEnabled(),
+    oidcProviderName: OIDC_PROVIDER_NAME,
+    passwordResetEnabled: ENABLE_PASSWORD_RESET,
+    rbacEnabled: ENABLE_RBAC,
+  });
+});
+
+registerOidcRoutes(app, db, login);
+
+app.post('/api/register', authLimiter, (req, res) => {
   if (process.env.ALLOW_REGISTRATION === 'false') return res.status(403).json({ error: 'Registration is disabled' });
   const { username, password } = req.body || {};
   if (!/^[\w.-]{3,32}$/.test(username || '')) return res.status(400).json({ error: 'Username: 3-32 letters, digits, . _ -' });
   if (typeof password !== 'string' || password.length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters' });
   const salt = crypto.randomBytes(16).toString('hex');
+  const isFirstUser = !db.prepare('SELECT 1 FROM users LIMIT 1').get();
+  const role = isFirstUser ? 'admin' : 'learner';
   try {
-    const { lastInsertRowid } = db.prepare('INSERT INTO users(username,salt,hash) VALUES(?,?,?)').run(username, salt, hashPw(password, salt));
+    const { lastInsertRowid } = db.prepare('INSERT INTO users(username,salt,hash,role) VALUES(?,?,?,?)')
+      .run(username, salt, hashPw(password, salt), role);
     login(req, res, lastInsertRowid);
-    res.json({ username });
+    res.json({ username, role });
   } catch {
     res.status(409).json({ error: 'Username already taken' });
   }
 });
 
-app.post('/api/login', (req, res) => {
+app.post('/api/login', authLimiter, (req, res) => {
   const { username, password } = req.body || {};
   const u = typeof username === 'string' && typeof password === 'string' && db.prepare('SELECT * FROM users WHERE username=?').get(username);
   const ok = u && crypto.timingSafeEqual(Buffer.from(hashPw(password, u.salt), 'hex'), Buffer.from(u.hash, 'hex'));
   if (!ok) return res.status(401).json({ error: 'Wrong username or password' });
   login(req, res, u.id);
-  res.json({ username: u.username });
+  res.json({ username: u.username, role: effectiveRole(u) });
 });
 
 app.post('/api/logout', (req, res) => {
@@ -72,7 +100,66 @@ app.post('/api/logout', (req, res) => {
   res.clearCookie('sid').json({});
 });
 
-app.get('/api/me', auth, (req, res) => res.json({ username: req.user.username }));
+app.get('/api/me', auth, (req, res) => {
+  const role = effectiveRole(req.user);
+  res.json({
+    username: req.user.username,
+    role,
+    canModerate: !ENABLE_RBAC || ['admin', 'moderator'].includes(role),
+  });
+});
+
+// Optional password reset flow (enabled only when ENABLE_PASSWORD_RESET=true)
+app.post('/api/auth/reset-request', authLimiter, async (req, res) => {
+  if (!ENABLE_PASSWORD_RESET) return res.status(404).json({ error: 'Password reset is not enabled' });
+  const username = String(req.body?.username || '').trim();
+  const u = username && db.prepare('SELECT id, username FROM users WHERE username=?').get(username);
+  if (u) {
+    const token = crypto.randomBytes(24).toString('hex');
+    const expires = Date.now() + 30 * 60 * 1000;
+    db.prepare('DELETE FROM reset_tokens WHERE user_id=? OR expires<=?').run(u.id, Date.now());
+    db.prepare('INSERT INTO reset_tokens(token, user_id, expires) VALUES(?,?,?)').run(token, u.id, expires);
+    console.log(`[password-reset] User "${u.username}" reset token (valid 30m): ${token}`);
+    if (process.env.RESET_WEBHOOK_URL) {
+      fetch(process.env.RESET_WEBHOOK_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: u.username, token, expiresAt: new Date(expires).toISOString() }),
+      }).catch(() => {});
+    }
+  }
+  res.json({ ok: true, message: 'If that account exists, a reset token has been issued.' });
+});
+
+app.post('/api/auth/reset-confirm', authLimiter, (req, res) => {
+  if (!ENABLE_PASSWORD_RESET) return res.status(404).json({ error: 'Password reset is not enabled' });
+  const token = String(req.body?.token || '').trim();
+  const password = req.body?.password;
+  if (!token || typeof password !== 'string' || password.length < 8) {
+    return res.status(400).json({ error: 'Valid token and password (min 8 chars) required' });
+  }
+  const row = db.prepare('SELECT user_id FROM reset_tokens WHERE token=? AND expires>?').get(token, Date.now());
+  if (!row) return res.status(400).json({ error: 'Invalid or expired reset token' });
+  const salt = crypto.randomBytes(16).toString('hex');
+  db.transaction(() => {
+    db.prepare('UPDATE users SET salt=?, hash=? WHERE id=?').run(salt, hashPw(password, salt), row.user_id);
+    db.prepare('DELETE FROM reset_tokens WHERE token=?').run(token);
+    db.prepare('DELETE FROM sessions WHERE user_id=?').run(row.user_id);
+  })();
+  res.json({ ok: true });
+});
+
+// Optional admin role management (enabled when ENABLE_RBAC=true)
+app.post('/api/admin/role', auth, requireRole('admin'), (req, res) => {
+  const username = String(req.body?.username || '').trim();
+  const role = String(req.body?.role || '').trim();
+  if (!username || !['admin', 'moderator', 'learner'].includes(role)) {
+    return res.status(400).json({ error: 'Invalid username or role (admin|moderator|learner)' });
+  }
+  const info = db.prepare('UPDATE users SET role=? WHERE username=?').run(role, username);
+  if (!info.changes) return res.status(404).json({ error: 'User not found' });
+  res.json({ ok: true, username, role });
+});
 
 // ---------- import status ----------
 app.get('/api/status', (req, res) => res.json(importStatus()));
@@ -88,11 +175,20 @@ const prevDayIso = dayStr => new Date(new Date(dayStr + 'T00:00:00Z').getTime() 
 function formatCard(w) {
   const isNew = !!w.isNew;
   const isNoun = !w.pos || w.pos === 'noun';
+  const article = (isNoun && w.article) ? w.article : null;
+  const prevFsrs = isNew ? null : {
+    stability: w.stability ?? 0,
+    difficulty: w.difficulty ?? 5.0,
+    reps: w.reps ?? 0,
+    lapses: w.lapses ?? 0,
+    last_review: w.last_review ?? null,
+  };
   return {
     id: w.id,
     word: w.word,
     pos: w.pos,
-    article: (isNoun && w.article) ? w.article : null,
+    article,
+    dehetRule: article ? getDeHetRuleHint(w.word, article) : null,
     ipa: w.ipa,
     glosses: JSON.parse(w.glosses || '[]'),
     altGlosses: w.alt_glosses ? JSON.parse(w.alt_glosses) : [],
@@ -102,6 +198,9 @@ function formatCard(w) {
     box: w.box ?? 0,
     priority: w.priority ?? 1,
     lastRating: w.last_rating ?? null,
+    lapses: w.lapses ?? 0,
+    isLeech: (w.lapses ?? 0) >= 4,
+    nextIntervals: fsrs.previewIntervals(prevFsrs),
     isNew,
     stage: w.stage || (isNew ? 'new' : 'due'),
     trackSource: w.trackSource || null,
@@ -366,7 +465,7 @@ app.get('/api/cards', auth, (req, res) => {
   // Step 1: Fetch due cards (strictly ordered High -> Normal -> Low priority)
   const duePoolLimit = randomizeDue ? Math.max(batchLimit * 3, 25) : batchLimit;
   const due = db.prepare(`
-    SELECT w.*, p.box, p.priority, p.last_rating, 0 AS isNew, 'due' AS stage
+    SELECT w.*, p.box, p.priority, p.last_rating, p.stability, p.difficulty, p.reps, p.lapses, p.last_review, 0 AS isNew, 'due' AS stage
     FROM progress p
     JOIN words w ON w.id = p.word_id
     WHERE p.user_id = ?
@@ -554,7 +653,7 @@ app.get('/api/cards', auth, (req, res) => {
     const consPoolLimit = randomizeDue ? Math.max(neededConsolidate * 3, 25) : neededConsolidate;
 
     const cons = db.prepare(`
-      SELECT w.*, p.box, p.priority, p.last_rating, 0 AS isNew, 'consolidate' AS stage
+      SELECT w.*, p.box, p.priority, p.last_rating, p.stability, p.difficulty, p.reps, p.lapses, p.last_review, 0 AS isNew, 'consolidate' AS stage
       FROM progress p
       JOIN words w ON w.id = p.word_id
       WHERE p.user_id = ?
@@ -603,13 +702,73 @@ app.get('/api/word/:term', auth, (req, res) => {
   if (!term) return res.status(400).json({ error: 'Empty query' });
   const uid = req.user.id;
   const row = db.prepare(`
-    SELECT w.*, COALESCE(p.box, 0) AS box, COALESCE(p.priority, 1) AS priority, p.last_rating, (p.word_id IS NULL) AS isNew
+    SELECT w.*, COALESCE(p.box, 0) AS box, COALESCE(p.priority, 1) AS priority, p.last_rating,
+           p.stability, p.difficulty, p.reps, p.lapses, p.last_review, (p.word_id IS NULL) AS isNew
     FROM words w
     LEFT JOIN progress p ON p.word_id = w.id AND p.user_id = ?
     WHERE w.word = ?
   `).get(uid, term);
   if (!row) return res.status(404).json({ error: 'Word not found' });
   res.json(formatCard(row));
+});
+
+app.get('/api/lab', auth, (req, res) => {
+  res.json({
+    verbs: VERBS,
+    sentences: SENTENCES,
+    confusables: CONFUSABLES,
+  });
+});
+
+app.post('/api/lab/score', auth, (req, res) => {
+  const pts = Math.max(0, Math.min(50, Math.round(Number(req.body?.points) || 0)));
+  if (pts > 0) {
+    db.prepare('UPDATE users SET score = score + ? WHERE id = ?').run(pts, req.user.id);
+  }
+  res.json({ ok: true, stats: getStats(req.user.id) });
+});
+
+app.post('/api/words/custom', auth, (req, res) => {
+  const rawWord = String(req.body?.word || '').trim().toLowerCase();
+  const rawGloss = String(req.body?.gloss || '').trim();
+  const rawArt = String(req.body?.article || '').trim().toLowerCase();
+  const rawPos = String(req.body?.pos || '').trim().toLowerCase() || (rawArt ? 'noun' : null);
+  const rawLvl = CEFR_LEVELS.includes(req.body?.level) ? req.body.level : 'A2';
+  const exNl = String(req.body?.exampleNl || '').trim() || null;
+  const exEn = String(req.body?.exampleEn || '').trim() || null;
+
+  if (!rawWord || rawWord.length > 60 || !rawGloss || rawGloss.length > 180) {
+    return res.status(400).json({ error: 'Please provide both a Dutch word and an English meaning.' });
+  }
+  const article = (!rawPos || rawPos === 'noun') && ['de', 'het', 'het, de'].includes(rawArt) ? rawArt : null;
+
+  const existing = db.prepare('SELECT id, glosses, article, pos, example_nl, example_en FROM words WHERE word = ?').get(rawWord);
+  if (existing) {
+    let glosses = [];
+    try { glosses = JSON.parse(existing.glosses || '[]'); } catch { glosses = []; }
+    if (!glosses.includes(rawGloss)) glosses.unshift(rawGloss);
+    db.prepare(`
+      UPDATE words
+      SET glosses = ?, article = COALESCE(?, article), pos = COALESCE(?, pos),
+          example_nl = COALESCE(?, example_nl), example_en = COALESCE(?, example_en),
+          globally_skipped = 0
+      WHERE id = ?
+    `).run(JSON.stringify(glosses), article, rawPos, exNl, exEn, existing.id);
+  } else {
+    db.prepare(`
+      INSERT INTO words(word, pos, article, glosses, level, example_nl, example_en)
+      VALUES(?, ?, ?, ?, ?, ?, ?)
+    `).run(rawWord, rawPos, article, JSON.stringify([rawGloss]), rawLvl, exNl, exEn);
+  }
+
+  const row = db.prepare(`
+    SELECT w.*, COALESCE(p.box, 0) AS box, COALESCE(p.priority, 1) AS priority, p.last_rating,
+           p.stability, p.difficulty, p.reps, p.lapses, p.last_review, (p.word_id IS NULL) AS isNew
+    FROM words w
+    LEFT JOIN progress p ON p.word_id = w.id AND p.user_id = ?
+    WHERE w.word = ?
+  `).get(req.user.id, rawWord);
+  res.json({ card: formatCard(row), stats: getStats(req.user.id) });
 });
 
 app.get('/api/search', auth, (req, res) => {
@@ -704,7 +863,7 @@ app.get('/api/reports', auth, (req, res) => {
   })));
 });
 
-app.post('/api/reports/:wordId/resolve', auth, (req, res) => {
+app.post('/api/reports/:wordId/resolve', auth, requireRole('admin', 'moderator'), (req, res) => {
   const wordId = +req.params.wordId;
   const action = req.body?.action; // 'skip_all' | 'dismiss'
   if (!Number.isInteger(wordId) || !['skip_all', 'dismiss'].includes(action)) {
@@ -818,9 +977,19 @@ function getStats(uid) {
     books: BOOKS,
     levels,
     themas,
+    leeches: db.prepare(`
+      SELECT COUNT(*) n FROM progress p
+      JOIN words w ON w.id = p.word_id
+      WHERE p.user_id=? AND p.lapses >= 4 AND w.globally_skipped = 0
+    `).get(uid).n,
     days: db.prepare(`
       SELECT day, reviews, correct, new_words AS newWords, goal_met AS goalMet
       FROM (SELECT * FROM daily WHERE user_id=? ORDER BY day DESC LIMIT 7)
+      ORDER BY day
+    `).all(uid),
+    heatmap: db.prepare(`
+      SELECT day, reviews, new_words AS newWords, goal_met AS goalMet
+      FROM (SELECT * FROM daily WHERE user_id=? ORDER BY day DESC LIMIT 182)
       ORDER BY day
     `).all(uid),
   };
@@ -834,6 +1003,7 @@ app.get('/api/daily-words', auth, (req, res) => {
   const day = /^\d{4}-\d{2}-\d{2}$/.test(rawDay) ? rawDay : todayIso();
   const rows = db.prepare(`
     SELECT w.*, COALESCE(p.box, 0) AS box, COALESCE(p.priority, 1) AS priority, 0 AS isNew,
+           p.stability, p.difficulty, p.reps, p.lapses, p.last_review,
            dw.is_new AS learnedToday, dw.last_rating AS lastRating,
            dw.reviews AS todayReviews, dw.updated_at AS reviewedAt
     FROM daily_words dw
@@ -855,17 +1025,20 @@ app.get('/api/daily-words', auth, (req, res) => {
   });
 });
 
-// rating: 0 = again, 1 = good, 2 = easy
+// FSRS rating: 0 = again, 1 = hard, 2 = good, 3 = easy
 app.post('/api/review', auth, (req, res) => {
   const { wordId, rating, dehetGuess } = req.body || {};
-  if (!Number.isInteger(wordId) || ![0, 1, 2].includes(rating)) return res.status(400).json({ error: 'Bad request' });
+  if (!Number.isInteger(wordId) || ![0, 1, 2, 3].includes(rating)) return res.status(400).json({ error: 'Bad request' });
   if (!db.prepare('SELECT 1 FROM words WHERE id=?').get(wordId)) return res.status(404).json({ error: 'Unknown word' });
 
   const dehetC = dehetGuess === 'correct' ? 1 : 0;
   const dehetW = dehetGuess === 'wrong' ? 1 : 0;
 
   const uid = req.user.id, now = Date.now(), day = todayIso();
-  const prevProgress = db.prepare('SELECT box, due, correct, wrong, priority, last_rating FROM progress WHERE user_id=? AND word_id=?').get(uid, wordId) || null;
+  const prevProgress = db.prepare(`
+    SELECT box, due, correct, wrong, priority, last_rating, stability, difficulty, reps, lapses, last_review
+    FROM progress WHERE user_id=? AND word_id=?
+  `).get(uid, wordId) || null;
   const prevDaily = db.prepare('SELECT reviews, correct, new_words, goal_met FROM daily WHERE user_id=? AND day=?').get(uid, day) || null;
   const prevDailyWord = db.prepare('SELECT is_new, last_rating, reviews, updated_at FROM daily_words WHERE user_id=? AND day=? AND word_id=?').get(uid, day, wordId) || null;
   const prevUser = {
@@ -880,16 +1053,10 @@ app.post('/api/review', auth, (req, res) => {
   };
 
   const isFirstReview = !prevProgress;
-  const curBox = prevProgress ? prevProgress.box : 0;
-  // Priority: 2 = Highest (Again), 1 = Normal (Good), 0 = Lowest (Easy)
-  const priority = rating === 0 ? 2 : (rating === 1 ? 1 : 0);
-  const box = rating === 0
-    ? 0
-    : (rating === 2
-      ? Math.min(BOX_DAYS.length - 1, Math.max(3, curBox + 2))
-      : Math.min(BOX_DAYS.length - 1, curBox + 1));
-  const due = rating === 0 ? now + 10 * 60000 : now + BOX_DAYS[box] * DAY;
-  const baseGained = rating === 0 ? 0 : (rating === 1 ? 10 : 15) + Math.min(req.user.streak, 10) * 2;
+  const sched = fsrs.scheduleCard(prevProgress, rating, now);
+  const { box, priority, due, stability, difficulty, reps, lapses } = sched;
+  const scoreMap = [0, 8, 10, 15];
+  const baseGained = rating === 0 ? 0 : scoreMap[rating] + Math.min(req.user.streak, 10) * 2;
   const streak = rating === 0 ? 0 : req.user.streak + 1;
   const ok = rating === 0 ? 0 : 1;
 
@@ -914,9 +1081,15 @@ app.post('/api/review', auth, (req, res) => {
 
   db.transaction(() => {
     db.prepare(`
-      INSERT INTO progress(user_id,word_id,box,due,correct,wrong,priority,last_rating) VALUES(?,?,?,?,?,?,?,?)
-      ON CONFLICT(user_id,word_id) DO UPDATE SET box=?, due=?, correct=correct+?, wrong=wrong+?, priority=?, last_rating=?
-    `).run(uid, wordId, box, due, ok, 1 - ok, priority, rating, box, due, ok, 1 - ok, priority, rating);
+      INSERT INTO progress(user_id,word_id,box,due,correct,wrong,priority,last_rating,stability,difficulty,reps,lapses,last_review)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(user_id,word_id) DO UPDATE SET
+        box=?, due=?, correct=correct+?, wrong=wrong+?, priority=?, last_rating=?,
+        stability=?, difficulty=?, reps=?, lapses=?, last_review=?
+    `).run(
+      uid, wordId, box, due, ok, 1 - ok, priority, rating, stability, difficulty, reps, lapses, now,
+      box, due, ok, 1 - ok, priority, rating, stability, difficulty, reps, lapses, now
+    );
 
     db.prepare(`
       UPDATE users
@@ -961,6 +1134,7 @@ app.post('/api/review', auth, (req, res) => {
   res.json({
     gained,
     dailyGoalJustMet,
+    nextInterval: sched.intervalLabel,
     undoToken: { id: res.locals.undoId },
     stats: getStats(uid),
   });
@@ -983,8 +1157,18 @@ app.post('/api/review/undo', auth, (req, res) => {
   db.transaction(() => {
     db.prepare('DELETE FROM undo_tokens WHERE user_id=? AND token=?').run(uid, token);
     if (prevProgress) {
-      db.prepare('UPDATE progress SET box=?, due=?, correct=?, wrong=?, priority=?, last_rating=? WHERE user_id=? AND word_id=?')
-        .run(prevProgress.box, prevProgress.due, prevProgress.correct, prevProgress.wrong, prevProgress.priority ?? 1, prevProgress.last_rating ?? null, uid, wordId);
+      db.prepare(`
+        UPDATE progress
+        SET box=?, due=?, correct=?, wrong=?, priority=?, last_rating=?,
+            stability=?, difficulty=?, reps=?, lapses=?, last_review=?
+        WHERE user_id=? AND word_id=?
+      `).run(
+        prevProgress.box, prevProgress.due, prevProgress.correct, prevProgress.wrong,
+        prevProgress.priority ?? 1, prevProgress.last_rating ?? null,
+        prevProgress.stability ?? 0, prevProgress.difficulty ?? 5.0,
+        prevProgress.reps ?? 0, prevProgress.lapses ?? 0, prevProgress.last_review ?? null,
+        uid, wordId
+      );
     } else {
       db.prepare('DELETE FROM progress WHERE user_id=? AND word_id=?').run(uid, wordId);
     }

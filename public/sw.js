@@ -1,5 +1,5 @@
-const CACHE = 'woordjes-shell-v8';
-const ASSETS = ['/', '/index.html', '/style.css', '/app.js', '/icon.svg', '/manifest.json'];
+const CACHE = 'woordjes-shell-v9';
+const ASSETS = ['/', '/index.html', '/style.css', '/lab.js', '/app.js', '/icon.svg', '/manifest.json'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).catch(() => {}));

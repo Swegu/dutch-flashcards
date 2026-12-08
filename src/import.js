@@ -1,16 +1,27 @@
-// Builds the word list from online open-data sources:
-//  1. hermitdave/FrequencyWords (Dutch 50k subtitle frequency list)
-//  2. kaikki.org (Dutch Wiktionary extract: lemmas, inflected forms, IPA, gender, examples, topics)
-//  3. FreeDict nld-eng (secondary bilingual dictionary for cross-checking meanings)
+// Builds the word list from open-data Dutch lexical databases, or loads a prebuilt offline lexicon pack:
+//  0. Prebuilt offline pack (LEXICON_FILE or LEXICON_URL -> instant load, zero live scraping)
+//  1. hermitdave/FrequencyWords or SUBTLEX-NL (spoken Dutch frequency list)
+//  2. OpenTaal wordlist (BSD/CC-BY official Dutch spelling verification)
+//  3. kaikki.org (Dutch Wiktionary extract: lemmas, inflected forms, IPA, gender, examples, topics)
+//  4. FreeDict nld-eng (secondary bilingual dictionary for cross-checking meanings)
+//  5. Tatoeba nld-eng (optional CC-BY bilingual example sentences)
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
 const readline = require('readline');
 const { Readable } = require('stream');
 const db = require('./db');
 
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
+const LEXICON_FILE = process.env.LEXICON_FILE || path.join(DATA_DIR, 'lexicon.json.gz');
+const LEXICON_URL = process.env.LEXICON_URL || '';
 const FREQ_URL = process.env.FREQ_URL || 'https://raw.githubusercontent.com/hermitdave/FrequencyWords/master/content/2018/nl/nl_50k.txt';
+const OPENTAAL_URL = process.env.OPENTAAL_URL || 'https://raw.githubusercontent.com/OpenTaal/opentaal-wordlist/master/elements/basiswoorden-gekeurd.txt';
 const DICT_URL = process.env.DICT_URL || 'https://kaikki.org/dictionary/Dutch/kaikki.org-dictionary-Dutch.jsonl';
 const FREEDICT_URL = process.env.FREEDICT_URL || 'https://raw.githubusercontent.com/freedict/fd-dictionaries/master/nld-eng/nld-eng.tei';
+const TATOEBA_URL = process.env.TATOEBA_URL || '';
 const WORD_LIMIT = +process.env.WORD_LIMIT || 0; // 0 = no limit
-const IMPORT_VERSION = `3|${WORD_LIMIT}`;
+const IMPORT_VERSION = `4|${WORD_LIMIT}`;
 const SKIP_POS = new Set(['name', 'character', 'symbol', 'prefix', 'suffix', 'infix', 'abbreviation', 'initialism']);
 const SKIP_TAGS = new Set(['obsolete', 'archaic', 'dialectal', 'rare', 'dated']);
 const VALID_WORD = /^[a-zà-ÿ]+(?:[-'][a-zà-ÿ]+)*$/;
@@ -119,28 +130,86 @@ async function loadFreeDict() {
   return map;
 }
 
-async function run() {
-  setMeta('import_state', 'running');
-  setMeta('import_message', 'Downloading frequency list…');
+async function loadOpenTaal(log = () => {}) {
+  const set = new Set();
+  if (!OPENTAAL_URL) return set;
+  try {
+    log('Downloading OpenTaal official Dutch wordlist…');
+    const txt = await (await fetchOk(OPENTAAL_URL)).text();
+    for (const line of txt.split('\n')) {
+      const w = line.trim().toLowerCase();
+      if (w.length > 1 && VALID_WORD.test(w)) set.add(w);
+    }
+  } catch (err) {
+    console.warn('OpenTaal wordlist unavailable, continuing without spelling filter:', err.message);
+  }
+  return set;
+}
+
+async function loadTatoebaExamples(log = () => {}) {
+  const map = new Map(); // word -> { text, english }
+  if (!TATOEBA_URL) return map;
+  try {
+    log('Downloading Tatoeba Dutch–English example sentences…');
+    const txt = await (await fetchOk(TATOEBA_URL)).text();
+    for (const line of txt.split('\n')) {
+      const parts = line.split('\t');
+      if (parts.length < 2) continue;
+      const nl = parts[0].trim();
+      const en = parts[1].trim();
+      if (!nl || !en || nl.length > 110 || nl.length < 12) continue;
+      for (const tok of nl.toLowerCase().replace(/[^a-zà-ÿ\s'-]/g, ' ').split(/\s+/)) {
+        if (tok.length > 2 && !map.has(tok)) map.set(tok, { text: nl, english: en });
+      }
+    }
+  } catch (err) {
+    console.warn('Tatoeba examples unavailable:', err.message);
+  }
+  return map;
+}
+
+async function tryLoadPrebuiltPack() {
+  let rawBuf = null;
+  if (LEXICON_FILE && fs.existsSync(LEXICON_FILE)) {
+    setMeta('import_message', `Loading offline lexicon pack (${path.basename(LEXICON_FILE)})…`);
+    rawBuf = fs.readFileSync(LEXICON_FILE);
+  } else if (LEXICON_URL) {
+    setMeta('import_message', 'Downloading prebuilt Dutch lexicon pack…');
+    const res = await fetchOk(LEXICON_URL);
+    rawBuf = Buffer.from(await res.arrayBuffer());
+  }
+  if (!rawBuf) return null;
+  const isGz = rawBuf.length >= 2 && rawBuf[0] === 0x1f && rawBuf[1] === 0x8b;
+  const jsonStr = (isGz ? zlib.gunzipSync(rawBuf) : rawBuf).toString('utf8');
+  const parsed = JSON.parse(jsonStr);
+  const items = Array.isArray(parsed) ? parsed : parsed.words;
+  if (!Array.isArray(items) || items.length < 50) return null;
+  return items;
+}
+
+async function buildLexiconEntries(log = msg => setMeta('import_message', msg)) {
+  log('Downloading frequency list…');
   const freqMap = new Map();
   for (const line of (await (await fetchOk(FREQ_URL)).text()).split('\n')) {
-    const [rawW, count] = line.split(' ');
+    const [rawW, count] = line.split(/\s+/);
     const w = (rawW || '').trim().toLowerCase();
     if (w.length > 1 && VALID_WORD.test(w) && !freqMap.has(w)) {
       freqMap.set(w, { r: freqMap.size + 1, freq: +count || null });
     }
   }
 
+  const openTaal = await loadOpenTaal(log);
   const freeDict = await loadFreeDict();
+  const tatoeba = await loadTatoebaExamples(log);
 
-  setMeta('import_message', 'Downloading Wiktionary dictionary…');
+  log('Downloading Wiktionary dictionary…');
   const res = await fetchOk(DICT_URL);
   const rl = readline.createInterface({ input: Readable.fromWeb(res.body), crlfDelay: Infinity });
 
   const entries = new Map();
   let n = 0;
   for await (const line of rl) {
-    if (++n % 25000 === 0) setMeta('import_message', `Reading dictionary… ${n} entries`);
+    if (++n % 25000 === 0) log(`Reading dictionary… ${n} entries`);
     let e;
     try { e = JSON.parse(line); } catch { continue; }
     if ((e.lang_code && e.lang_code !== 'nl') || SKIP_POS.has(e.pos)) continue;
@@ -240,6 +309,8 @@ async function run() {
     const fallbackLemma = f.main.length === 0 && f.lemmaRefs.size > 0 ? [...f.lemmaRefs][0] : null;
 
     const finalPos = f.pos || f.anyPos || null;
+    const exObj = f.ex || tatoeba.get(w) || null;
+    const inOpenTaal = openTaal.size === 0 || openTaal.has(w);
     const item = {
       word: w,
       pos: finalPos,
@@ -248,26 +319,58 @@ async function run() {
       altGlosses,
       conflict,
       ipa: f.ipa || null,
-      exNl: f.ex?.text || null,
-      exEn: f.ex?.english || null,
+      exNl: exObj?.text || null,
+      exEn: exObj?.english || null,
       rawRank: bestRank,
       freq: totalFreq || null,
       forms: formsList,
       lemma: fallbackLemma,
       topics,
       rawTopics: [...f.rawTopics],
+      inOpenTaal,
     };
 
     if (bestRank !== null) rankedRows.push(item);
-    else unrankedRows.push(item);
+    else if (inOpenTaal || f.main.length > 0) unrankedRows.push(item);
   }
 
   rankedRows.sort((a, b) => a.rawRank - b.rawRank);
-  unrankedRows.sort((a, b) => a.word.localeCompare(b.word, 'nl'));
+  unrankedRows.sort((a, b) => (Number(b.inOpenTaal) - Number(a.inOpenTaal)) || a.word.localeCompare(b.word, 'nl'));
 
   const combined = [...rankedRows, ...unrankedRows].slice(0, WORD_LIMIT || undefined);
   if (combined.length < 50) throw new Error(`Only ${combined.length} words found - import aborted`);
 
+  let seqRank = 0;
+  return combined.map(x => {
+    const rank = x.rawRank !== null ? ++seqRank : null;
+    const level = db.computeWordLevel({
+      rank,
+      word: x.word,
+      topics: x.topics,
+      exampleNl: x.exNl,
+      rawTopics: x.rawTopics,
+    });
+    return {
+      rank,
+      word: x.word,
+      pos: x.pos,
+      article: x.article,
+      glosses: x.glosses,
+      altGlosses: x.altGlosses,
+      conflict: x.conflict,
+      ipa: x.ipa,
+      exNl: x.exNl,
+      exEn: x.exEn,
+      freq: x.freq,
+      forms: x.forms,
+      lemma: x.lemma,
+      topics: x.topics,
+      level,
+    };
+  });
+}
+
+function saveLexiconToDb(combined) {
   setMeta('import_message', `Saving ${combined.length} words to database…`);
 
   const ins = db.prepare(`
@@ -293,31 +396,28 @@ async function run() {
 
   db.transaction(() => {
     db.prepare('UPDATE words SET rank = NULL').run();
-    let seqRank = 0;
     for (const x of combined) {
-      const assignedRank = x.rawRank !== null ? ++seqRank : null;
-      const level = db.computeWordLevel({
-        rank: assignedRank,
+      const level = x.level || db.computeWordLevel({
+        rank: x.rank ?? null,
         word: x.word,
         topics: x.topics,
         exampleNl: x.exNl,
-        rawTopics: x.rawTopics,
       });
       ins.run(
-        assignedRank,
+        x.rank ?? null,
         x.word,
-        x.pos,
-        x.article,
-        JSON.stringify(x.glosses),
-        x.altGlosses.length ? JSON.stringify(x.altGlosses) : null,
-        x.conflict,
-        x.ipa,
-        x.exNl,
-        x.exEn,
-        x.freq,
-        x.forms.length ? JSON.stringify(x.forms) : null,
-        x.lemma,
-        x.topics.length ? JSON.stringify(x.topics) : null,
+        x.pos || null,
+        x.article || null,
+        JSON.stringify(x.glosses || []),
+        x.altGlosses?.length ? JSON.stringify(x.altGlosses) : null,
+        x.conflict ? 1 : 0,
+        x.ipa || null,
+        x.exNl || null,
+        x.exEn || null,
+        x.freq || null,
+        x.forms?.length ? JSON.stringify(x.forms) : null,
+        x.lemma || null,
+        x.topics?.length ? JSON.stringify(x.topics) : null,
         level
       );
     }
@@ -332,6 +432,22 @@ async function run() {
   setMeta('import_version', IMPORT_VERSION);
   setMeta('import_state', 'done');
   setMeta('import_message', '');
+}
+
+async function run() {
+  setMeta('import_state', 'running');
+  let combined = null;
+  try {
+    combined = await tryLoadPrebuiltPack();
+  } catch (err) {
+    console.warn('Prebuilt lexicon pack unavailable, falling back to live open-data build:', err.message);
+  }
+  if (!combined) {
+    combined = await buildLexiconEntries();
+  } else if (WORD_LIMIT > 0) {
+    combined = combined.slice(0, WORD_LIMIT);
+  }
+  saveLexiconToDb(combined);
 }
 
 function startImport() {
@@ -358,4 +474,4 @@ const importStatus = () => ({
   enriching: running || getMeta('import_state') === 'running',
 });
 
-module.exports = { startImport, importStatus };
+module.exports = { startImport, importStatus, buildLexiconEntries };
