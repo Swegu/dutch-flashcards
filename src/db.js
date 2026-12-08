@@ -109,6 +109,11 @@ CREATE TABLE IF NOT EXISTS progress(
   wrong INTEGER NOT NULL DEFAULT 0,
   priority INTEGER NOT NULL DEFAULT 1,
   last_rating INTEGER,
+  stability REAL NOT NULL DEFAULT 0,
+  difficulty REAL NOT NULL DEFAULT 5.0,
+  reps INTEGER NOT NULL DEFAULT 0,
+  lapses INTEGER NOT NULL DEFAULT 0,
+  last_review INTEGER,
   PRIMARY KEY(user_id, word_id)
 );
 CREATE INDEX IF NOT EXISTS progress_due ON progress(user_id, due);
@@ -208,8 +213,31 @@ ensureColumns('daily', [
 ensureColumns('progress', [
   ['priority', 'INTEGER NOT NULL DEFAULT 1'],
   ['last_rating', 'INTEGER'],
+  ['stability', 'REAL NOT NULL DEFAULT 0'],
+  ['difficulty', 'REAL NOT NULL DEFAULT 5.0'],
+  ['reps', 'INTEGER NOT NULL DEFAULT 0'],
+  ['lapses', 'INTEGER NOT NULL DEFAULT 0'],
+  ['last_review', 'INTEGER'],
 ]);
 db.exec('CREATE INDEX IF NOT EXISTS progress_priority ON progress(user_id, priority DESC, due ASC)');
+if (db.prepare("SELECT value FROM meta WHERE key='progress_fsrs_migrated'").get()?.value !== '1') {
+  db.exec(`
+    UPDATE progress
+    SET stability = CASE box
+          WHEN 0 THEN 0.4
+          WHEN 1 THEN 1.0
+          WHEN 2 THEN 3.0
+          WHEN 3 THEN 7.0
+          WHEN 4 THEN 14.0
+          WHEN 5 THEN 30.0
+          ELSE 60.0
+        END,
+        reps = MAX(1, correct + wrong),
+        lapses = wrong
+    WHERE reps = 0
+  `);
+  db.prepare("INSERT INTO meta VALUES('progress_fsrs_migrated', '1') ON CONFLICT(key) DO UPDATE SET value=excluded.value").run();
+}
 if (db.prepare("SELECT value FROM meta WHERE key='progress_priority_migrated'").get()?.value !== '1') {
   db.exec(`
     UPDATE progress

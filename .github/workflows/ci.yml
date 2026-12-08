@@ -15,7 +15,7 @@ jobs:
           node-version: 22
           cache: npm
       - name: Syntax check
-        run: node --check src/db.js src/themas.js src/import.js src/server.js public/app.js public/sw.js
+        run: node --check src/db.js src/fsrs.js src/dutch.js src/themas.js src/import.js src/server.js public/lab.js public/app.js public/sw.js
       - name: Audit Thema word lists
         run: |
           node -e "

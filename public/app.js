@@ -1,6 +1,6 @@
 const T = {
   login: 'Log in', register: 'Create account', username: 'Username', password: 'Password (min. 8 characters)',
-  logout: 'Log out', show: 'Show answer', again: 'Again', good: 'Good', easy: 'Easy', score: 'Score', streak: 'Streak',
+  logout: 'Log out', show: 'Show answer', again: 'Again', hard: 'Hard', good: 'Good', easy: 'Easy', score: 'Score', streak: 'Streak',
   dayStreak: 'Day streak', answerStreak: 'Answer streak',
   best: 'Best streak', learned: 'Words started', mastered: 'Mastered', accuracy: 'Accuracy', today: 'Today', due: 'Due now',
   dehetAccuracy: 'de / het Accuracy',
@@ -19,7 +19,7 @@ const T = {
   searchPlaceholder: 'Search Dutch or English word…', undo: 'Undo', undoneToast: 'Last rating undone.',
   dailyPattern: 'Daily Learn Pattern',
   modeDaily: '📅 Daily Plan', modeFree: '♾️ Free Practice',
-  practiceFlashcard: '🃏 Flashcards', practiceType: '⌨️ Type Word',
+  practiceFlashcard: '🃏 Cards', practiceType: '⌨️ Type', practiceListen: '🎧 Listen',
   dehetFilter: '🏷️ de/het Nouns',
   stepNew: '🌱 New words', stepReviews: '🔄 Reviews', stepGoal: '🎯 Today',
   goalCompleteBadge: '✓ Goal met',
@@ -108,12 +108,12 @@ let mixBookPct = Number(localStorage.mixBookPct) || 70;
 let randomBand = localStorage.randomBand || 'all';
 let levelOrder = ['shuffle', 'random', 'rank'].includes(localStorage.levelOrder) ? localStorage.levelOrder : 'shuffle';
 let dehetOnly = localStorage.dehetOnly === '1';
-let practiceMode = localStorage.practiceMode === 'type' ? 'type' : 'flashcard';
+let practiceMode = ['flashcard', 'type', 'listen'].includes(localStorage.practiceMode) ? localStorage.practiceMode : 'flashcard';
 let studyMode = localStorage.studyMode === 'free' ? 'free' : 'daily';
 let extraPractice = false;
 let themaOrder = localStorage.themaOrder === 'alpha' ? 'alpha' : 'random';
 
-let activeModal = null; // null | 'filters' | 'search'
+let activeModal = null; // null | 'filters' | 'search' | 'add-word'
 let stats, queue = [], card = null, flipped = false, gain = 0, mode = 'login', authErr = '';
 let queueEpoch = 0, fillPromise = null;
 let reporting = false, showingReports = false, reportsList = [];
@@ -199,6 +199,8 @@ function updateChrome() {
   $('#logout').hidden = !loggedIn;
   $('#side-logout').hidden = !loggedIn;
   $('#top-search-btn').hidden = !loggedIn;
+  const topAdd = $('#top-add-btn');
+  if (topAdd) topAdd.hidden = !loggedIn;
 
   const repBtn = $('#reports-btn');
   const sideRepBtn = $('#side-reports-btn');
@@ -265,6 +267,7 @@ async function start() {
   updateChrome();
   renderModals();
   if (tab === 'progress') await loadDailyWords('');
+  if (tab === 'lab' && window.WoordjesLab) await window.WoordjesLab.ensureLoaded(api);
   await next();
 }
 
@@ -322,8 +325,12 @@ async function next() {
   reporting = false;
   resetCardInteraction();
   render();
-  if (practiceMode === 'type' && tab === 'study' && card && !activeModal) {
+  if ((practiceMode === 'type' || practiceMode === 'listen') && tab === 'study' && card && !activeModal) {
     setTimeout(() => $('#type-input')?.focus(), 10);
+    if (practiceMode === 'listen' && window.WoordjesLab) {
+      const spoken = card.article ? `${card.article.split(',')[0].trim()} ${card.word}` : card.word;
+      setTimeout(() => window.WoordjesLab.speakDutch(spoken), 120);
+    }
   }
   if (queue.length < 3) fill().catch(() => {});
 }
@@ -509,7 +516,9 @@ async function rate(r) {
     if (res.dailyGoalJustMet) {
       showToast(t('dailyGoalToast'), true);
     } else {
-      showToast(`${t(['again', 'good', 'easy'][r])}${gain ? ` (+${gain})` : ''}`, true);
+      const lbl = t(['again', 'hard', 'good', 'easy'][r] || 'good');
+      const iv = res.nextInterval ? ` · next ${res.nextInterval}` : '';
+      showToast(`${lbl}${gain ? ` (+${gain})` : ''}${iv}`, true);
     }
   } catch (e) {
     return view(`<p class="err">${esc(e.message)}</p>`);
@@ -779,9 +788,10 @@ function dailyRailHtml() {
         </button>
       </div>
       <div style="margin-bottom:8px;">
-        <div class="segmented full" role="group" aria-label="Practice mode">
+        <div class="segmented full compact-seg" role="group" aria-label="Practice mode">
           <button type="button" class="${practiceMode === 'flashcard' ? 'active' : ''}" data-act="set-practice-mode" data-mode="flashcard">${t('practiceFlashcard')}</button>
           <button type="button" class="${practiceMode === 'type' ? 'active' : ''}" data-act="set-practice-mode" data-mode="type">${t('practiceType')}</button>
+          <button type="button" class="${practiceMode === 'listen' ? 'active' : ''}" data-act="set-practice-mode" data-mode="listen">${t('practiceListen')}</button>
         </div>
       </div>
       ${filterControlsHtml(false)}
@@ -829,8 +839,9 @@ function mobileStudyBarHtml() {
     <div class="mob-filter-row">
       <button type="button" class="mob-filter-btn" data-act="open-filters">🎛️ ${esc(activeSummary)}</button>
       <div class="segmented" role="group" aria-label="Practice mode">
-        <button type="button" class="${practiceMode === 'flashcard' ? 'active' : ''}" data-act="set-practice-mode" data-mode="flashcard">🃏</button>
-        <button type="button" class="${practiceMode === 'type' ? 'active' : ''}" data-act="set-practice-mode" data-mode="type">⌨️</button>
+        <button type="button" class="${practiceMode === 'flashcard' ? 'active' : ''}" data-act="set-practice-mode" data-mode="flashcard" title="Flashcards">🃏</button>
+        <button type="button" class="${practiceMode === 'type' ? 'active' : ''}" data-act="set-practice-mode" data-mode="type" title="Type Word">⌨️</button>
+        <button type="button" class="${practiceMode === 'listen' ? 'active' : ''}" data-act="set-practice-mode" data-mode="listen" title="Listen & Type">🎧</button>
       </div>
     </div>
   </div>`;
@@ -879,12 +890,14 @@ function cardBadgesHtml(c) {
   } else if (studyTrack === 'random') {
     sourceBadge = '<span class="pill source-pill source-random">🎲 Random</span>';
   }
+  const leechBadge = c.isLeech ? '<span class="pill leech-pill">🩸 Hard word</span>' : '';
   const levelBadge = `<span class="pill level-badge level-${esc(c.level || 'C2')}">${esc(c.level || 'C2')}</span>`;
-  return `${levelBadge}${stageBadge}${sourceBadge}${priorityBadgeHtml(c)}${themaBadges}${topicBadges}`;
+  return `${levelBadge}${stageBadge}${sourceBadge}${leechBadge}${priorityBadgeHtml(c)}${themaBadges}${topicBadges}`;
 }
 
 function cardBackDetailsHtml(c) {
   const rankLabel = c.rank ? `${t('rank')} #${c.rank}` : t('unranked');
+  const ruleHtml = c.dehetRule ? `<div class="rule-callout">💡 ${esc(c.dehetRule)}</div>` : '';
   const conflictHtml = c.meaningConflict && c.altGlosses?.length ? `
     <div class="warn-box">
       <strong>⚠️ ${t('conflictWarn')}</strong>
@@ -899,9 +912,10 @@ function cardBackDetailsHtml(c) {
     </div>` : '';
 
   return `
+    ${ruleHtml}
     ${conflictHtml}
     ${formsHtml}
-    ${c.exampleNl ? `<div class="ex"><i>${esc(c.exampleNl)}</i><br>${esc(c.exampleEn || '')}</div>` : ''}
+    ${c.exampleNl ? `<div class="ex"><i>${esc(c.exampleNl)}</i> <button type="button" class="icon audio-btn" data-act="speak" data-text="${esc(c.exampleNl)}" title="Listen to example">🔊</button><br>${esc(c.exampleEn || '')}</div>` : ''}
     <div class="src">
       ${t('source')}: <a href="${esc(c.sourceUrl)}" target="_blank" rel="noopener">Wiktionary ↗</a>
       · ${rankLabel}
@@ -909,12 +923,17 @@ function cardBackDetailsHtml(c) {
 }
 
 function ratingButtonsHtml(suggestedRating = null) {
-  return `<div class="rate">${[['again', 0], ['good', 1], ['easy', 2]]
-    .map(([k, r]) => `<button type="button" class="${suggestedRating === r ? 'suggested-rate' : ''}" data-act="rate" data-r="${r}">${t(k)}${showHints ? ` <small>${r + 1}</small>` : ''}</button>`).join('')}</div>`;
+  const ivs = card?.nextIntervals || ['10m', '1d', '3d', '7d'];
+  return `<div class="rate rate-4">${[['again', 0], ['hard', 1], ['good', 2], ['easy', 3]]
+    .map(([k, r]) => `<button type="button" class="${suggestedRating === r ? 'suggested-rate' : ''}" data-act="rate" data-r="${r}">
+      <span class="rate-lbl">${t(k)}${showHints ? ` <small>${r + 1}</small>` : ''}</span>
+      <span class="rate-iv">${esc(ivs[r] || '')}</span>
+    </button>`).join('')}</div>`;
 }
 
 function cardHtml() {
   const c = card;
+  const spokenWord = c.article ? `${c.article.split(',')[0].trim()} ${c.word}` : c.word;
   const reportModal = reporting ? `
     <div class="report-box" data-stop="1">
       <h3>${t('reportTitle')}: <b>${esc(c.word)}</b></h3>
@@ -926,7 +945,8 @@ function cardHtml() {
       </div>
     </div>` : '';
 
-  if (practiceMode === 'type') {
+  if (practiceMode === 'type' || practiceMode === 'listen') {
+    const isListen = practiceMode === 'listen';
     let typeContent = '';
     let suggested = null;
 
@@ -943,10 +963,18 @@ function cardHtml() {
           <button type="button" class="art-btn art-het ${typeArticle === 'het' ? 'selected' : ''}" data-act="pick-type-art" data-art="het">het</button>
         </div>` : '';
 
-      typeContent = `<div class="card-center">
+      const promptHeader = isListen ? `
+        <div class="type-prompt-label muted">🎧 Listen &amp; type the Dutch word ${c.article ? '· <strong class="dehet-callout">include de / het</strong>' : ''}</div>
+        <div class="row-actions center-actions" style="margin:6px 0;">
+          <button type="button" class="primary" data-act="speak" data-text="${esc(spokenWord)}">🔊 Play Audio${showHints ? ' <small>A</small>' : ''}</button>
+          <button type="button" data-act="speak-slow" data-text="${esc(spokenWord)}">🐢 Slow</button>
+        </div>` : `
         <div class="type-prompt-label muted">${t('typePromptHint')} ${c.article ? '· <strong class="dehet-callout">include de / het</strong>' : ''}</div>
         <div class="tr prompt-gloss">${c.glosses.map(esc).join('; ')}</div>
-        <div class="meta">${esc(c.pos || '')}</div>
+        <div class="meta">${esc(c.pos || '')}</div>`;
+
+      typeContent = `<div class="card-center">
+        ${promptHeader}
         ${hintLine}
         <form id="type-form" class="type-form" data-stop="1">
           <div class="type-input-row">
@@ -964,10 +992,10 @@ function cardHtml() {
       let bannerHtml = '';
       if (typeResult) {
         if (typeResult.status === 'perfect') {
-          suggested = 1;
+          suggested = 2;
           bannerHtml = `<div class="type-feedback ok">✓ Perfect! <b>${esc(typeResult.expectedFull)}</b></div>`;
         } else if (typeResult.status === 'article_wrong') {
-          suggested = 0;
+          suggested = 1;
           const artDisp = c.article.toUpperCase();
           bannerHtml = `<div class="type-feedback warn">⚠️ Spelling is right, but the article is <b>${esc(artDisp)}</b> ${esc(c.word)} ${typeResult.chosenArt ? `(you chose <i>${esc(typeResult.chosenArt)}</i>)` : '(no article chosen)'}</div>`;
         } else {
@@ -978,7 +1006,10 @@ function cardHtml() {
 
       typeContent = `<div class="card-center reveal-anim">
         ${bannerHtml}
-        <div class="word">${c.article ? `${articlePillHtml(c.article)} ` : ''}${esc(c.word)}</div>
+        <div class="word">
+          ${c.article ? `${articlePillHtml(c.article)} ` : ''}${esc(c.word)}
+          <button type="button" class="icon audio-btn" data-act="speak" data-text="${esc(spokenWord)}" title="Listen (A)">🔊</button>
+        </div>
         ${showDetails ? `<div class="meta">${esc(c.pos || '')} ${esc(c.ipa || '')}</div>` : (c.pos ? `<div class="meta">${esc(c.pos)}</div>` : '')}
         <div class="tr">${c.glosses.map(esc).join('; ')}</div>
         ${cardBackDetailsHtml(c)}
@@ -1012,7 +1043,7 @@ function cardHtml() {
           <button type="button" class="art-btn art-het" data-act="guess-art" data-art="het">het${showHints ? ' <small>H</small>' : ''}</button>
         </div>
         <button type="button" class="primary show-btn" data-act="flip">${t('show')}${showHints ? ' <small>Space</small>' : ''}</button>
-      </div>` : `<div><button type="button" class="primary show-btn" data-act="flip">${t('show')}${showHints ? ' <small>Space</small>' : ''}</button>${showHints ? '<div class="desktop-flip-hint">Click anywhere on card to flip</div>' : ''}</div>`;
+      </div>` : `<div><button type="button" class="primary show-btn" data-act="flip">${t('show')}${showHints ? ' <small>Space</small>' : ''}</button>${showHints ? '<div class="desktop-flip-hint">Click anywhere on card to flip · Press A for audio</div>' : ''}</div>`;
   }
 
   let guessFeedback = '';
@@ -1028,7 +1059,7 @@ function cardHtml() {
     ${cardBackDetailsHtml(c)}
   </div>` : '';
 
-  const suggestedFlash = cardDehetGuess === 'wrong' ? 0 : (cardDehetGuess === 'correct' ? 1 : null);
+  const suggestedFlash = cardDehetGuess === 'wrong' ? 0 : (cardDehetGuess === 'correct' ? 2 : null);
 
   return `
     <div class="card" data-act="flip">
@@ -1036,6 +1067,7 @@ function cardHtml() {
         <div class="badges">${cardBadgesHtml(c)}</div>
         <div class="card-actions">
           ${gain ? `<span class="gain">+${gain}</span>` : ''}
+          <button type="button" class="icon audio-btn" data-act="speak" data-text="${esc(flipped ? spokenWord : c.word)}" title="Listen (A)">🔊</button>
           <button type="button" class="icon report-btn" data-act="open-report" title="${t('report')}">🚩</button>
         </div>
       </div>
@@ -1205,8 +1237,8 @@ function dailyWordsInspectorHtml() {
     </button>
   `).join('');
 
-  const ratingLabel = r => [t('again'), t('good'), t('easy')][r] || t('good');
-  const ratingClass = r => ['rate-bad', 'rate-ok', 'rate-good'][r] || 'rate-ok';
+  const ratingLabel = r => [t('again'), t('hard'), t('good'), t('easy')][r] || t('good');
+  const ratingClass = r => ['rate-bad', 'rate-warn', 'rate-ok', 'rate-good'][r] || 'rate-ok';
 
   return `<section class="panel">
     <div class="panel-head">
@@ -1243,6 +1275,14 @@ function dailyWordsInspectorHtml() {
 function progressTabHtml() {
   const s = stats, pct = (n, tot) => Math.round(n / (tot || 1) * 100), max = Math.max(1, ...s.days.map(d => d.reviews));
   const dehetStr = s.dehetTotal ? `${s.dehetAccuracy}% (${s.dehetCorrect}/${s.dehetTotal})` : '—';
+  const heatmapSection = window.WoordjesLab ? `
+    <section class="panel">
+      <div class="panel-head wrap-head">
+        <h2>🗓️ Study Activity (Last 26 Weeks)</h2>
+        ${s.leeches ? `<span class="pill leech-pill">🩸 ${s.leeches} hard word${s.leeches === 1 ? '' : 's'}</span>` : ''}
+      </div>
+      ${window.WoordjesLab.heatmapHtml(s.heatmap || [], dailyWordsDay)}
+    </section>` : '';
 
   return `
     <section class="stats-grid">
@@ -1253,6 +1293,7 @@ function progressTabHtml() {
       <div class="stat-box"><b>${s.accuracy}%</b><span>${t('accuracy')}</span></div>
       <div class="stat-box"><b>${esc(dehetStr)}</b><span>${t('dehetAccuracy')}</span></div>
     </section>
+    ${heatmapSection}
     <section class="panel">
       <h2>${t('stats')}</h2>
       <p class="muted">${t('answerStreak')}: <b>${s.streak}</b> (${t('best')}: <b>${s.bestStreak}</b>) · ${t('today')}: <b>${s.today.correct}/${s.today.reviews}</b></p>
@@ -1479,6 +1520,37 @@ function renderModals() {
       </div>
       <input id="modal-search-input" type="search" value="${esc(searchQuery)}" placeholder="${t('searchPlaceholder')}" autocomplete="off">
       <div class="search-results-list">${searchResultsHtml(searchResults)}</div>`;
+  } else if (activeModal === 'add-word') {
+    content = `
+      <div class="panel-head">
+        <h2>➕ Add Custom Dutch Word</h2>
+        <button type="button" data-act="close-modal">✕</button>
+      </div>
+      <form id="add-word-form" class="filter-stack">
+        <div class="add-word-row">
+          <select name="article" aria-label="Article">
+            <option value="">No article</option>
+            <option value="de">de</option>
+            <option value="het">het</option>
+            <option value="het, de">het, de</option>
+          </select>
+          <input name="word" placeholder="Dutch word (e.g. gezelligheid)" required maxlength="60">
+        </div>
+        <input name="gloss" placeholder="English meaning (e.g. coziness, conviviality)" required maxlength="180">
+        <div class="add-word-row">
+          <select name="level" aria-label="CEFR Level">
+            <option value="A1">A1 · Beginner</option>
+            <option value="A2" selected>A2 · Elementary</option>
+            <option value="B1">B1 · Intermediate</option>
+            <option value="B2">B2 · Upper-Int.</option>
+            <option value="C1">C1 · Advanced</option>
+          </select>
+          <input name="pos" placeholder="Part of speech (noun, verb…)" maxlength="24">
+        </div>
+        <input name="exampleNl" placeholder="Dutch example sentence (optional)" maxlength="200">
+        <input name="exampleEn" placeholder="English example translation (optional)" maxlength="200">
+        <button type="submit" class="primary">Save &amp; Practice Word</button>
+      </form>`;
   }
 
   root.innerHTML = `<div class="modal-backdrop" data-act="backdrop-close"><div class="modal-sheet" data-stop="1">${content}</div></div>`;
@@ -1491,6 +1563,8 @@ function render() {
   let bodyHtml = '';
   if (showingReports) {
     bodyHtml = reportsPanelHtml();
+  } else if (tab === 'lab' && window.WoordjesLab) {
+    bodyHtml = window.WoordjesLab.renderLabHtml();
   } else if (tab === 'curriculum') {
     bodyHtml = curriculumTabHtml();
   } else if (tab === 'progress') {
@@ -1515,7 +1589,7 @@ function render() {
 
   view(bodyHtml);
 
-  if (activeId === 'type-input' || activeId === 'thema-word-search') {
+  if (activeId === 'type-input' || activeId === 'thema-word-search' || activeId === 'lab-verb-input') {
     const inp = document.getElementById(activeId);
     if (inp) {
       inp.focus();
@@ -1542,6 +1616,16 @@ function renderAuth() {
   </form>`);
 }
 
+async function awardLabPoints(points) {
+  if (!points) return;
+  try {
+    const res = await api('lab/score', { points });
+    stats = res.stats;
+    updateChrome();
+    showToast(`+${points} XP!`);
+  } catch { /* ignore */ }
+}
+
 document.addEventListener('submit', async e => {
   if (e.target.id === 'auth') {
     e.preventDefault();
@@ -1554,6 +1638,30 @@ document.addEventListener('submit', async e => {
   } else if (e.target.id === 'type-form') {
     e.preventDefault();
     submitTypedAnswer();
+  } else if (e.target.id === 'lab-verb-form' && window.WoordjesLab) {
+    e.preventDefault();
+    window.WoordjesLab.handleVerbSubmit(render, awardLabPoints);
+  } else if (e.target.id === 'add-word-form') {
+    e.preventDefault();
+    try {
+      const data = Object.fromEntries(new FormData(e.target));
+      const res = await api('words/custom', data);
+      stats = res.stats;
+      if (card && card.id !== res.card.id) queue.unshift(card);
+      card = res.card;
+      flipped = false;
+      reporting = false;
+      showingReports = false;
+      activeModal = null;
+      tab = localStorage.tab = 'study';
+      resetCardInteraction();
+      updateChrome();
+      renderModals();
+      render();
+      showToast(`Added "${res.card.word}"!`);
+    } catch (err) {
+      showToast(err.message);
+    }
   }
 });
 
@@ -1596,6 +1704,8 @@ document.addEventListener('input', e => {
     }, 180);
   } else if (e.target.id === 'type-input') {
     typeText = e.target.value;
+  } else if (e.target.id === 'lab-verb-input' && window.WoordjesLab) {
+    window.WoordjesLab.state.verbInput = e.target.value;
   } else if (e.target.id === 'thema-word-search') {
     themaSearch = e.target.value;
     render();
@@ -1614,6 +1724,28 @@ document.addEventListener('click', async e => {
   if (!el) return;
   const act = el.dataset.act;
 
+  if (act === 'speak' || act === 'speak-slow') {
+    e.stopPropagation();
+    if (window.WoordjesLab) {
+      window.WoordjesLab.speakDutch(el.dataset.text || card?.word || '', act === 'speak-slow');
+    }
+    return;
+  }
+  if (act === 'open-add-word') {
+    activeModal = 'add-word';
+    renderModals();
+    setTimeout(() => $('#add-word-form input[name="word"]')?.focus(), 10);
+    return;
+  }
+  if (act.startsWith('lab-') && window.WoordjesLab) {
+    const handled = await window.WoordjesLab.handleAction(act, el, {
+      api,
+      onUpdate: render,
+      onAward: awardLabPoints,
+    });
+    if (handled) return;
+  }
+
   if (act === 'switch-tab') {
     tab = localStorage.tab = el.dataset.tab || 'study';
     showingReports = false;
@@ -1623,9 +1755,12 @@ document.addEventListener('click', async e => {
     if (tab === 'progress' && !dailyWordsLoaded) {
       render();
       await loadDailyWords(dailyWordsDay);
+    } else if (tab === 'lab' && window.WoordjesLab && !window.WoordjesLab.state.loaded) {
+      render();
+      await window.WoordjesLab.ensureLoaded(api);
     }
     render();
-    if (tab === 'study' && practiceMode === 'type' && card && !flipped) {
+    if (tab === 'study' && (practiceMode === 'type' || practiceMode === 'listen') && card && !flipped) {
       setTimeout(() => $('#type-input')?.focus(), 10);
     }
   } else if (act === 'cycle-theme') {
@@ -1710,11 +1845,18 @@ document.addEventListener('click', async e => {
   } else if (act === 'rate') {
     rate(+el.dataset.r);
   } else if (act === 'set-practice-mode') {
-    practiceMode = localStorage.practiceMode = el.dataset.mode === 'type' ? 'type' : 'flashcard';
+    const m = el.dataset.mode;
+    practiceMode = localStorage.practiceMode = ['flashcard', 'type', 'listen'].includes(m) ? m : 'flashcard';
     flipped = false;
     resetCardInteraction();
     render();
-    if (practiceMode === 'type') setTimeout(() => $('#type-input')?.focus(), 10);
+    if (practiceMode === 'type' || practiceMode === 'listen') {
+      setTimeout(() => $('#type-input')?.focus(), 10);
+      if (practiceMode === 'listen' && card && window.WoordjesLab) {
+        const spoken = card.article ? `${card.article.split(',')[0].trim()} ${card.word}` : card.word;
+        setTimeout(() => window.WoordjesLab.speakDutch(spoken), 120);
+      }
+    }
   } else if (act === 'toggle-dehet') {
     dehetOnly = !dehetOnly;
     localStorage.dehetOnly = dehetOnly ? '1' : '0';
@@ -1917,6 +2059,14 @@ document.addEventListener('keydown', e => {
     return;
   }
   if (activeModal || tab !== 'study' || !card || showingReports || reporting) return;
+  if ((e.key === 'a' || e.key === 'A') && window.WoordjesLab) {
+    e.preventDefault();
+    const spoken = (flipped || practiceMode === 'listen') && card.article
+      ? `${card.article.split(',')[0].trim()} ${card.word}`
+      : card.word;
+    window.WoordjesLab.speakDutch(spoken);
+    return;
+  }
   if (!flipped) {
     if (practiceMode === 'flashcard') {
       if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); flip(); }
@@ -1927,21 +2077,42 @@ document.addEventListener('keydown', e => {
       $('#type-input')?.focus();
     }
   } else {
-    if (['1', '2', '3'].includes(e.key)) {
+    if (['1', '2', '3', '4'].includes(e.key)) {
       rate(+e.key - 1);
     } else if (e.key === 'Enter' && document.activeElement?.tagName !== 'BUTTON') {
-      if (practiceMode === 'type') {
+      if (practiceMode === 'type' || practiceMode === 'listen') {
         e.preventDefault();
-        const suggested = typeResult ? (typeResult.status === 'perfect' ? 1 : 0) : 1;
+        const suggested = typeResult
+          ? (typeResult.status === 'perfect' ? 2 : (typeResult.status === 'article_wrong' ? 1 : 0))
+          : 2;
         rate(suggested);
       } else if (cardDehetGuess) {
         e.preventDefault();
-        rate(cardDehetGuess === 'wrong' ? 0 : 1);
+        rate(cardDehetGuess === 'wrong' ? 0 : 2);
       }
     }
   }
   if (e.key === 'r' || e.key === 'R') { reporting = true; render(); $('#report-reason')?.focus(); }
 });
+
+// Mobile swipe gestures on flipped flashcards (left=Again, right=Good, up=Easy)
+let touchStartX = 0, touchStartY = 0;
+document.addEventListener('touchstart', e => {
+  if (!flipped || tab !== 'study' || !e.target.closest('.card') || e.touches.length !== 1) return;
+  touchStartX = e.touches[0].clientX;
+  touchStartY = e.touches[0].clientY;
+}, { passive: true });
+document.addEventListener('touchend', e => {
+  if (!flipped || tab !== 'study' || !card || reporting || !touchStartX) return;
+  const dx = e.changedTouches[0].clientX - touchStartX;
+  const dy = e.changedTouches[0].clientY - touchStartY;
+  touchStartX = 0; touchStartY = 0;
+  if (Math.abs(dx) > 75 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+    rate(dx < 0 ? 0 : 2);
+  } else if (dy < -85 && Math.abs(dy) > Math.abs(dx) * 1.4) {
+    rate(3);
+  }
+}, { passive: true });
 
 document.addEventListener('mousemove', e => {
   const cardEl = e.target.closest('.card');

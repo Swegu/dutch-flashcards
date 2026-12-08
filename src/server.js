@@ -2,6 +2,8 @@ const express = require('express');
 const crypto = require('crypto');
 const path = require('path');
 const db = require('./db');
+const fsrs = require('./fsrs');
+const { getDeHetRuleHint, VERBS, SENTENCES, CONFUSABLES } = require('./dutch');
 const { startImport, importStatus } = require('./import');
 
 const BOX_DAYS = [0, 1, 3, 7, 14, 30, 60];
@@ -88,11 +90,20 @@ const prevDayIso = dayStr => new Date(new Date(dayStr + 'T00:00:00Z').getTime() 
 function formatCard(w) {
   const isNew = !!w.isNew;
   const isNoun = !w.pos || w.pos === 'noun';
+  const article = (isNoun && w.article) ? w.article : null;
+  const prevFsrs = isNew ? null : {
+    stability: w.stability ?? 0,
+    difficulty: w.difficulty ?? 5.0,
+    reps: w.reps ?? 0,
+    lapses: w.lapses ?? 0,
+    last_review: w.last_review ?? null,
+  };
   return {
     id: w.id,
     word: w.word,
     pos: w.pos,
-    article: (isNoun && w.article) ? w.article : null,
+    article,
+    dehetRule: article ? getDeHetRuleHint(w.word, article) : null,
     ipa: w.ipa,
     glosses: JSON.parse(w.glosses || '[]'),
     altGlosses: w.alt_glosses ? JSON.parse(w.alt_glosses) : [],
@@ -102,6 +113,9 @@ function formatCard(w) {
     box: w.box ?? 0,
     priority: w.priority ?? 1,
     lastRating: w.last_rating ?? null,
+    lapses: w.lapses ?? 0,
+    isLeech: (w.lapses ?? 0) >= 4,
+    nextIntervals: fsrs.previewIntervals(prevFsrs),
     isNew,
     stage: w.stage || (isNew ? 'new' : 'due'),
     trackSource: w.trackSource || null,
@@ -366,7 +380,7 @@ app.get('/api/cards', auth, (req, res) => {
   // Step 1: Fetch due cards (strictly ordered High -> Normal -> Low priority)
   const duePoolLimit = randomizeDue ? Math.max(batchLimit * 3, 25) : batchLimit;
   const due = db.prepare(`
-    SELECT w.*, p.box, p.priority, p.last_rating, 0 AS isNew, 'due' AS stage
+    SELECT w.*, p.box, p.priority, p.last_rating, p.stability, p.difficulty, p.reps, p.lapses, p.last_review, 0 AS isNew, 'due' AS stage
     FROM progress p
     JOIN words w ON w.id = p.word_id
     WHERE p.user_id = ?
@@ -554,7 +568,7 @@ app.get('/api/cards', auth, (req, res) => {
     const consPoolLimit = randomizeDue ? Math.max(neededConsolidate * 3, 25) : neededConsolidate;
 
     const cons = db.prepare(`
-      SELECT w.*, p.box, p.priority, p.last_rating, 0 AS isNew, 'consolidate' AS stage
+      SELECT w.*, p.box, p.priority, p.last_rating, p.stability, p.difficulty, p.reps, p.lapses, p.last_review, 0 AS isNew, 'consolidate' AS stage
       FROM progress p
       JOIN words w ON w.id = p.word_id
       WHERE p.user_id = ?
@@ -603,13 +617,73 @@ app.get('/api/word/:term', auth, (req, res) => {
   if (!term) return res.status(400).json({ error: 'Empty query' });
   const uid = req.user.id;
   const row = db.prepare(`
-    SELECT w.*, COALESCE(p.box, 0) AS box, COALESCE(p.priority, 1) AS priority, p.last_rating, (p.word_id IS NULL) AS isNew
+    SELECT w.*, COALESCE(p.box, 0) AS box, COALESCE(p.priority, 1) AS priority, p.last_rating,
+           p.stability, p.difficulty, p.reps, p.lapses, p.last_review, (p.word_id IS NULL) AS isNew
     FROM words w
     LEFT JOIN progress p ON p.word_id = w.id AND p.user_id = ?
     WHERE w.word = ?
   `).get(uid, term);
   if (!row) return res.status(404).json({ error: 'Word not found' });
   res.json(formatCard(row));
+});
+
+app.get('/api/lab', auth, (req, res) => {
+  res.json({
+    verbs: VERBS,
+    sentences: SENTENCES,
+    confusables: CONFUSABLES,
+  });
+});
+
+app.post('/api/lab/score', auth, (req, res) => {
+  const pts = Math.max(0, Math.min(50, Math.round(Number(req.body?.points) || 0)));
+  if (pts > 0) {
+    db.prepare('UPDATE users SET score = score + ? WHERE id = ?').run(pts, req.user.id);
+  }
+  res.json({ ok: true, stats: getStats(req.user.id) });
+});
+
+app.post('/api/words/custom', auth, (req, res) => {
+  const rawWord = String(req.body?.word || '').trim().toLowerCase();
+  const rawGloss = String(req.body?.gloss || '').trim();
+  const rawArt = String(req.body?.article || '').trim().toLowerCase();
+  const rawPos = String(req.body?.pos || '').trim().toLowerCase() || (rawArt ? 'noun' : null);
+  const rawLvl = CEFR_LEVELS.includes(req.body?.level) ? req.body.level : 'A2';
+  const exNl = String(req.body?.exampleNl || '').trim() || null;
+  const exEn = String(req.body?.exampleEn || '').trim() || null;
+
+  if (!rawWord || rawWord.length > 60 || !rawGloss || rawGloss.length > 180) {
+    return res.status(400).json({ error: 'Please provide both a Dutch word and an English meaning.' });
+  }
+  const article = (!rawPos || rawPos === 'noun') && ['de', 'het', 'het, de'].includes(rawArt) ? rawArt : null;
+
+  const existing = db.prepare('SELECT id, glosses, article, pos, example_nl, example_en FROM words WHERE word = ?').get(rawWord);
+  if (existing) {
+    let glosses = [];
+    try { glosses = JSON.parse(existing.glosses || '[]'); } catch { glosses = []; }
+    if (!glosses.includes(rawGloss)) glosses.unshift(rawGloss);
+    db.prepare(`
+      UPDATE words
+      SET glosses = ?, article = COALESCE(?, article), pos = COALESCE(?, pos),
+          example_nl = COALESCE(?, example_nl), example_en = COALESCE(?, example_en),
+          globally_skipped = 0
+      WHERE id = ?
+    `).run(JSON.stringify(glosses), article, rawPos, exNl, exEn, existing.id);
+  } else {
+    db.prepare(`
+      INSERT INTO words(word, pos, article, glosses, level, example_nl, example_en)
+      VALUES(?, ?, ?, ?, ?, ?, ?)
+    `).run(rawWord, rawPos, article, JSON.stringify([rawGloss]), rawLvl, exNl, exEn);
+  }
+
+  const row = db.prepare(`
+    SELECT w.*, COALESCE(p.box, 0) AS box, COALESCE(p.priority, 1) AS priority, p.last_rating,
+           p.stability, p.difficulty, p.reps, p.lapses, p.last_review, (p.word_id IS NULL) AS isNew
+    FROM words w
+    LEFT JOIN progress p ON p.word_id = w.id AND p.user_id = ?
+    WHERE w.word = ?
+  `).get(req.user.id, rawWord);
+  res.json({ card: formatCard(row), stats: getStats(req.user.id) });
 });
 
 app.get('/api/search', auth, (req, res) => {
@@ -818,9 +892,19 @@ function getStats(uid) {
     books: BOOKS,
     levels,
     themas,
+    leeches: db.prepare(`
+      SELECT COUNT(*) n FROM progress p
+      JOIN words w ON w.id = p.word_id
+      WHERE p.user_id=? AND p.lapses >= 4 AND w.globally_skipped = 0
+    `).get(uid).n,
     days: db.prepare(`
       SELECT day, reviews, correct, new_words AS newWords, goal_met AS goalMet
       FROM (SELECT * FROM daily WHERE user_id=? ORDER BY day DESC LIMIT 7)
+      ORDER BY day
+    `).all(uid),
+    heatmap: db.prepare(`
+      SELECT day, reviews, new_words AS newWords, goal_met AS goalMet
+      FROM (SELECT * FROM daily WHERE user_id=? ORDER BY day DESC LIMIT 182)
       ORDER BY day
     `).all(uid),
   };
@@ -834,6 +918,7 @@ app.get('/api/daily-words', auth, (req, res) => {
   const day = /^\d{4}-\d{2}-\d{2}$/.test(rawDay) ? rawDay : todayIso();
   const rows = db.prepare(`
     SELECT w.*, COALESCE(p.box, 0) AS box, COALESCE(p.priority, 1) AS priority, 0 AS isNew,
+           p.stability, p.difficulty, p.reps, p.lapses, p.last_review,
            dw.is_new AS learnedToday, dw.last_rating AS lastRating,
            dw.reviews AS todayReviews, dw.updated_at AS reviewedAt
     FROM daily_words dw
@@ -855,17 +940,20 @@ app.get('/api/daily-words', auth, (req, res) => {
   });
 });
 
-// rating: 0 = again, 1 = good, 2 = easy
+// FSRS rating: 0 = again, 1 = hard, 2 = good, 3 = easy
 app.post('/api/review', auth, (req, res) => {
   const { wordId, rating, dehetGuess } = req.body || {};
-  if (!Number.isInteger(wordId) || ![0, 1, 2].includes(rating)) return res.status(400).json({ error: 'Bad request' });
+  if (!Number.isInteger(wordId) || ![0, 1, 2, 3].includes(rating)) return res.status(400).json({ error: 'Bad request' });
   if (!db.prepare('SELECT 1 FROM words WHERE id=?').get(wordId)) return res.status(404).json({ error: 'Unknown word' });
 
   const dehetC = dehetGuess === 'correct' ? 1 : 0;
   const dehetW = dehetGuess === 'wrong' ? 1 : 0;
 
   const uid = req.user.id, now = Date.now(), day = todayIso();
-  const prevProgress = db.prepare('SELECT box, due, correct, wrong, priority, last_rating FROM progress WHERE user_id=? AND word_id=?').get(uid, wordId) || null;
+  const prevProgress = db.prepare(`
+    SELECT box, due, correct, wrong, priority, last_rating, stability, difficulty, reps, lapses, last_review
+    FROM progress WHERE user_id=? AND word_id=?
+  `).get(uid, wordId) || null;
   const prevDaily = db.prepare('SELECT reviews, correct, new_words, goal_met FROM daily WHERE user_id=? AND day=?').get(uid, day) || null;
   const prevDailyWord = db.prepare('SELECT is_new, last_rating, reviews, updated_at FROM daily_words WHERE user_id=? AND day=? AND word_id=?').get(uid, day, wordId) || null;
   const prevUser = {
@@ -880,16 +968,10 @@ app.post('/api/review', auth, (req, res) => {
   };
 
   const isFirstReview = !prevProgress;
-  const curBox = prevProgress ? prevProgress.box : 0;
-  // Priority: 2 = Highest (Again), 1 = Normal (Good), 0 = Lowest (Easy)
-  const priority = rating === 0 ? 2 : (rating === 1 ? 1 : 0);
-  const box = rating === 0
-    ? 0
-    : (rating === 2
-      ? Math.min(BOX_DAYS.length - 1, Math.max(3, curBox + 2))
-      : Math.min(BOX_DAYS.length - 1, curBox + 1));
-  const due = rating === 0 ? now + 10 * 60000 : now + BOX_DAYS[box] * DAY;
-  const baseGained = rating === 0 ? 0 : (rating === 1 ? 10 : 15) + Math.min(req.user.streak, 10) * 2;
+  const sched = fsrs.scheduleCard(prevProgress, rating, now);
+  const { box, priority, due, stability, difficulty, reps, lapses } = sched;
+  const scoreMap = [0, 8, 10, 15];
+  const baseGained = rating === 0 ? 0 : scoreMap[rating] + Math.min(req.user.streak, 10) * 2;
   const streak = rating === 0 ? 0 : req.user.streak + 1;
   const ok = rating === 0 ? 0 : 1;
 
@@ -914,9 +996,15 @@ app.post('/api/review', auth, (req, res) => {
 
   db.transaction(() => {
     db.prepare(`
-      INSERT INTO progress(user_id,word_id,box,due,correct,wrong,priority,last_rating) VALUES(?,?,?,?,?,?,?,?)
-      ON CONFLICT(user_id,word_id) DO UPDATE SET box=?, due=?, correct=correct+?, wrong=wrong+?, priority=?, last_rating=?
-    `).run(uid, wordId, box, due, ok, 1 - ok, priority, rating, box, due, ok, 1 - ok, priority, rating);
+      INSERT INTO progress(user_id,word_id,box,due,correct,wrong,priority,last_rating,stability,difficulty,reps,lapses,last_review)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(user_id,word_id) DO UPDATE SET
+        box=?, due=?, correct=correct+?, wrong=wrong+?, priority=?, last_rating=?,
+        stability=?, difficulty=?, reps=?, lapses=?, last_review=?
+    `).run(
+      uid, wordId, box, due, ok, 1 - ok, priority, rating, stability, difficulty, reps, lapses, now,
+      box, due, ok, 1 - ok, priority, rating, stability, difficulty, reps, lapses, now
+    );
 
     db.prepare(`
       UPDATE users
@@ -961,6 +1049,7 @@ app.post('/api/review', auth, (req, res) => {
   res.json({
     gained,
     dailyGoalJustMet,
+    nextInterval: sched.intervalLabel,
     undoToken: { id: res.locals.undoId },
     stats: getStats(uid),
   });
@@ -983,8 +1072,18 @@ app.post('/api/review/undo', auth, (req, res) => {
   db.transaction(() => {
     db.prepare('DELETE FROM undo_tokens WHERE user_id=? AND token=?').run(uid, token);
     if (prevProgress) {
-      db.prepare('UPDATE progress SET box=?, due=?, correct=?, wrong=?, priority=?, last_rating=? WHERE user_id=? AND word_id=?')
-        .run(prevProgress.box, prevProgress.due, prevProgress.correct, prevProgress.wrong, prevProgress.priority ?? 1, prevProgress.last_rating ?? null, uid, wordId);
+      db.prepare(`
+        UPDATE progress
+        SET box=?, due=?, correct=?, wrong=?, priority=?, last_rating=?,
+            stability=?, difficulty=?, reps=?, lapses=?, last_review=?
+        WHERE user_id=? AND word_id=?
+      `).run(
+        prevProgress.box, prevProgress.due, prevProgress.correct, prevProgress.wrong,
+        prevProgress.priority ?? 1, prevProgress.last_rating ?? null,
+        prevProgress.stability ?? 0, prevProgress.difficulty ?? 5.0,
+        prevProgress.reps ?? 0, prevProgress.lapses ?? 0, prevProgress.last_review ?? null,
+        uid, wordId
+      );
     } else {
       db.prepare('DELETE FROM progress WHERE user_id=? AND word_id=?').run(uid, wordId);
     }
